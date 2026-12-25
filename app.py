@@ -1,17 +1,24 @@
 
 import streamlit as st
-import yfinance as yf
 import pandas as pd
 import numpy as np
+import yfinance as yf
 import plotly.graph_objects as go
-from datetime import datetime
 
-st.set_page_config(page_title="KJ AI Trader 4.0", layout="wide")
+st.set_page_config(
+    page_title="KJ AI Trader 5.0",
+    page_icon="📈",
+    layout="wide"
+)
 
-st.title("🚀 KJ AI Trader 4.0")
-st.caption("Educational market scanner | Paper trading only")
+st.title("📈 KJ AI Trader 5.0")
+st.caption("Educational Stock Scanner | Paper Analysis Only")
 
-st.info("Market data Yahoo Finance se aata hai. Data delayed ya incomplete ho sakta hai. Signals guaranteed nahi hain.")
+st.warning(
+    "Data source: Yahoo Finance (unofficial). "
+    "Data may be delayed, incomplete or unavailable. "
+    "Signals are educational indicators, not guaranteed predictions."
+)
 
 STOCKS = {
     "RELIANCE": "RELIANCE.NS",
@@ -26,346 +33,602 @@ STOCKS = {
     "LT": "LT.NS"
 }
 
-@st.cache_data(ttl=300)
-def fetch_data(symbol, period, interval):
-    df = yf.Ticker(symbol).history(
-        period=period,
-        interval=interval,
-        auto_adjust=True
-    )
-    if df.empty:
-        return df
-    return df.dropna(subset=["Close", "High", "Low", "Volume"])
+INTERVALS = {
+    "5m": ("5m", "30d"),
+    "15m": ("15m", "60d"),
+    "30m": ("30m", "60d"),
+    "1D": ("1d", "2y")
+}
 
-def add_indicators(df):
+
+@st.cache_data(ttl=180)
+def get_data(symbol, interval):
+    yf_interval, period = INTERVALS[interval]
+
+    df = yf.download(
+        symbol,
+        period=period,
+        interval=yf_interval,
+        auto_adjust=True,
+        progress=False,
+        threads=False
+    )
+
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    required = ["Open", "High", "Low", "Close", "Volume"]
+
+    if not all(col in df.columns for col in required):
+        return pd.DataFrame()
+
+    df = df[required].copy()
+    df = df.dropna(subset=["Close"])
+    df = df[df["Close"] > 0]
+
+    if df.empty:
+        return pd.DataFrame()
+
+    return df
+
+
+def calculate_indicators(df):
     df = df.copy()
 
-    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
-    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+    close = df["Close"]
+    volume = df["Volume"].fillna(0)
 
-    delta = df["Close"].diff()
+    df["EMA20"] = close.ewm(
+        span=20, adjust=False
+    ).mean()
+
+    df["EMA50"] = close.ewm(
+        span=50, adjust=False
+    ).mean()
+
+    delta = close.diff()
+
     gain = delta.clip(lower=0)
     loss = -delta.clip(upper=0)
 
-    avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+    avg_gain = gain.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1/14, adjust=False
+    ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
+
     df["RSI"] = 100 - (100 / (1 + rs))
     df["RSI"] = df["RSI"].fillna(50)
 
-    typical = (df["High"] + df["Low"] + df["Close"]) / 3
-    volume = df["Volume"].replace(0, np.nan)
-    df["VWAP"] = (typical * volume).cumsum() / volume.cumsum()
+    typical = (
+        df["High"] + df["Low"] + df["Close"]
+    ) / 3
 
-    df["Volume_Avg"] = df["Volume"].rolling(20).mean()
-    df["Volume_Ratio"] = (
-        df["Volume"] / df["Volume_Avg"].replace(0, np.nan)
+    # Session-based VWAP
+    session = pd.Series(
+        df.index.date, index=df.index
     )
 
-    return df.dropna(subset=["EMA50", "VWAP"])
+    pv = typical * volume
 
-def analyse_stock(df):
+    cumulative_pv = pv.groupby(session).cumsum()
+    cumulative_volume = volume.groupby(session).cumsum()
+
+    df["VWAP"] = (
+        cumulative_pv /
+        cumulative_volume.replace(0, np.nan)
+    )
+
+    df["VWAP"] = df["VWAP"].fillna(df["Close"])
+
+    avg_volume = volume.rolling(20).mean()
+
+    df["VolumeRatio"] = (
+        volume / avg_volume.replace(0, np.nan)
+    ).replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    return df.dropna(subset=["EMA20", "EMA50"])
+
+
+def analyse(df):
     if len(df) < 55:
         return None
 
     row = df.iloc[-1]
-    bull = 0
-    bear = 0
+
+    price = float(row["Close"])
+    ema20 = float(row["EMA20"])
+    ema50 = float(row["EMA50"])
+    rsi = float(row["RSI"])
+    vwap = float(row["VWAP"])
+    volume_ratio = float(row["VolumeRatio"])
+
+    score = 0
     reasons = []
 
-    if row["EMA20"] > row["EMA50"]:
-        bull += 25
-        reasons.append("EMA20 above EMA50")
+    if ema20 > ema50:
+        score += 35
+        reasons.append("EMA20 above EMA50: bullish trend")
     else:
-        bear += 25
-        reasons.append("EMA20 below EMA50")
+        reasons.append("EMA20 below EMA50: weak trend")
 
-    if row["Close"] > row["VWAP"]:
-        bull += 20
-        reasons.append("Price above VWAP")
+    if price > vwap:
+        score += 25
+        reasons.append("Price above session VWAP")
     else:
-        bear += 20
-        reasons.append("Price below VWAP")
+        reasons.append("Price below session VWAP")
 
-    if 50 <= row["RSI"] <= 70:
-        bull += 20
-        reasons.append("RSI bullish zone")
-    elif row["RSI"] < 45:
-        bear += 20
-        reasons.append("RSI weak zone")
-
-    if row["Close"] > row["EMA20"]:
-        bull += 20
-        reasons.append("Price above EMA20")
+    if 50 <= rsi <= 70:
+        score += 20
+        reasons.append("RSI in bullish zone")
+    elif rsi > 70:
+        score += 10
+        reasons.append("RSI elevated")
     else:
-        bear += 20
-        reasons.append("Price below EMA20")
+        reasons.append("RSI below 50: weak momentum")
 
-    if pd.notna(row["Volume_Ratio"]) and row["Volume_Ratio"] > 1.2:
-        if bull > bear:
-            bull += 15
-        elif bear > bull:
-            bear += 15
-        reasons.append("Volume confirmation")
+    if volume_ratio >= 1.5:
+        score += 20
+        reasons.append("Volume significantly above average")
+    elif volume_ratio >= 1:
+        score += 10
+        reasons.append("Volume around or above average")
+    else:
+        reasons.append("Volume below average")
 
-    if bull >= 65 and bull > bear:
+    # Conservative educational signal rules
+    if score >= 70 and ema20 > ema50 and price > vwap:
         signal = "BUY"
-        score = bull
-    elif bear >= 65 and bear > bull:
+    elif score <= 30 and ema20 < ema50 and price < vwap:
         signal = "SELL"
-        score = bear
     else:
         signal = "WAIT"
-        score = max(bull, bear)
 
     return {
         "Signal": signal,
-        "Score": min(int(score), 100),
-        "Price": round(float(row["Close"]), 2),
-        "RSI": round(float(row["RSI"]), 2),
-        "EMA20": round(float(row["EMA20"]), 2),
-        "EMA50": round(float(row["EMA50"]), 2),
-        "VWAP": round(float(row["VWAP"]), 2),
-        "Volume Ratio": round(float(row["Volume_Ratio"]), 2)
-            if pd.notna(row["Volume_Ratio"]) else 0,
+        "Score": score,
+        "Price": price,
+        "RSI": rsi,
+        "EMA20": ema20,
+        "EMA50": ema50,
+        "VWAP": vwap,
+        "VolumeRatio": volume_ratio,
         "Reasons": reasons
     }
 
-def backtest(df):
+
+def backtest(df, cost_bps):
     data = df.copy()
 
-    data["Entry"] = (
+    if len(data) < 55:
+        return None
+
+    # Long-only educational strategy
+    entry = (
+        (data["Close"] > data["EMA20"]) &
         (data["EMA20"] > data["EMA50"]) &
-        (data["RSI"] > 50) &
-        (data["Close"] > data["VWAP"])
+        (data["Close"] > data["VWAP"]) &
+        (data["RSI"] >= 50) &
+        (data["RSI"] <= 70)
     )
 
-    data["Exit"] = (
-        (data["EMA20"] < data["EMA50"]) |
+    exit_signal = (
+        (data["Close"] < data["EMA20"]) |
         (data["RSI"] < 45)
     )
 
     position = []
-    holding = 0
+    holding = False
 
-    for _, row in data.iterrows():
-        if holding == 0 and row["Entry"]:
-            holding = 1
-        elif holding == 1 and row["Exit"]:
-            holding = 0
-        position.append(holding)
+    for i in range(len(data)):
+        if not holding and entry.iloc[i]:
+            holding = True
+        elif holding and exit_signal.iloc[i]:
+            holding = False
+
+        position.append(1 if holding else 0)
 
     data["Position"] = position
 
-    # Next candle return use hota hai, taaki look-ahead bias kam ho.
-    data["Strategy_Return"] = (
-        data["Position"].shift(1).fillna(0) *
-        data["Close"].pct_change().fillna(0)
+    # Signal is acted upon on the next candle
+    data["HeldPosition"] = (
+        data["Position"].shift(1).fillna(0)
+    )
+
+    market_return = data["Close"].pct_change().fillna(0)
+
+    turnover = data["HeldPosition"].diff().abs()
+    turnover.iloc[0] = data["HeldPosition"].iloc[0]
+
+    transaction_cost = turnover * (cost_bps / 10000)
+
+    data["StrategyReturn"] = (
+        data["HeldPosition"] * market_return
+        - transaction_cost
     )
 
     data["Equity"] = (
-        1 + data["Strategy_Return"]
+        1 + data["StrategyReturn"]
     ).cumprod()
 
     data["BuyHold"] = (
-        1 + data["Close"].pct_change().fillna(0)
+        1 + market_return
     ).cumprod()
 
-    completed_trades = (
-        (data["Position"].diff() == 1).sum()
+    completed = (
+        data["StrategyReturn"][
+            data["StrategyReturn"] != 0
+        ]
     )
 
-    active_returns = data.loc[
-        data["Position"].shift(1).fillna(0) == 1,
-        "Strategy_Return"
-    ]
+    # Round-trip trade statistics from position changes
+    changes = data["HeldPosition"].diff().fillna(
+        data["HeldPosition"].iloc[0]
+    )
 
-    wins = (active_returns > 0).sum()
+    trade_returns = []
+    entry_price = None
+
+    for i in range(len(data)):
+        if changes.iloc[i] > 0:
+            entry_price = float(data["Close"].iloc[i])
+
+        elif changes.iloc[i] < 0 and entry_price is not None:
+            exit_price = float(data["Close"].iloc[i])
+            trade_returns.append(
+                (exit_price / entry_price) - 1
+                - (2 * cost_bps / 10000)
+            )
+            entry_price = None
+
+    trades = pd.Series(trade_returns)
+
+    wins = int((trades > 0).sum())
+    total_trades = len(trades)
+
     win_rate = (
-        wins / len(active_returns) * 100
-        if len(active_returns) > 0 else 0
+        wins / total_trades * 100
+        if total_trades else 0
     )
 
-    total_return = (data["Equity"].iloc[-1] - 1) * 100
-    buy_hold_return = (data["BuyHold"].iloc[-1] - 1) * 100
+    gross_profit = trades[trades > 0].sum()
+    gross_loss = abs(trades[trades < 0].sum())
+
+    if gross_loss > 0:
+        profit_factor = gross_profit / gross_loss
+    elif gross_profit > 0:
+        profit_factor = np.inf
+    else:
+        profit_factor = 0
 
     drawdown = (
-        data["Equity"] / data["Equity"].cummax() - 1
+        data["Equity"] /
+        data["Equity"].cummax() - 1
     )
-    max_drawdown = drawdown.min() * 100
 
-    return data, {
-        "Strategy Return": round(total_return, 2),
-        "Buy & Hold Return": round(buy_hold_return, 2),
-        "Entry Signals": int(completed_trades),
-        "Positive Periods": round(win_rate, 2),
-        "Max Drawdown": round(max_drawdown, 2)
+    strategy_return = (
+        data["Equity"].iloc[-1] - 1
+    ) * 100
+
+    buy_hold_return = (
+        data["BuyHold"].iloc[-1] - 1
+    ) * 100
+
+    return {
+        "data": data,
+        "strategy_return": strategy_return,
+        "buy_hold_return": buy_hold_return,
+        "trades": total_trades,
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "max_drawdown": drawdown.min() * 100
     }
 
-st.sidebar.header("⚙️ Scanner Settings")
 
-interval = st.sidebar.selectbox(
+# Sidebar
+st.sidebar.header("Scanner Settings")
+
+selected_interval = st.sidebar.selectbox(
     "Time Interval",
-    ["5m", "15m", "30m", "1d"]
+    list(INTERVALS.keys()),
+    index=0
 )
 
-period = "1y" if interval == "1d" else (
-    "60d" if interval == "30m" else "5d"
+selected_stock = st.sidebar.selectbox(
+    "Select Stock",
+    list(STOCKS.keys())
 )
 
-st.sidebar.caption("Data source: Yahoo Finance")
+cost_bps = st.sidebar.slider(
+    "Estimated cost per transaction (bps)",
+    min_value=0,
+    max_value=100,
+    value=20
+)
 
-if "scan_results" not in st.session_state:
-    st.session_state.scan_results = None
+st.sidebar.caption(
+    "Cost is a simplified assumption, not an actual broker fee calculation."
+)
+
+# Stock scanner
+st.header("1. NSE Stock Scanner")
 
 if st.button("🔄 Fetch Market Data", type="primary"):
-    results = []
+    scanner_results = []
 
     progress = st.progress(0)
     status = st.empty()
 
     for i, (name, symbol) in enumerate(STOCKS.items()):
-        status.write(f"Scanning {name}...")
+        status.write(f"Fetching {name}...")
 
         try:
-            df = fetch_data(symbol, period, interval)
+            raw = get_data(symbol, selected_interval)
 
-            if not df.empty:
-                df = add_indicators(df)
-                analysis = analyse_stock(df)
+            if not raw.empty:
+                df = calculate_indicators(raw)
+                result = analyse(df)
 
-                if analysis:
-                    results.append({
+                if result:
+                    scanner_results.append({
                         "Stock": name,
-                        **{k: v for k, v in analysis.items()
-                           if k != "Reasons"}
+                        "Signal": result["Signal"],
+                        "Score": result["Score"],
+                        "Price": round(result["Price"], 2),
+                        "RSI": round(result["RSI"], 2),
+                        "EMA20": round(result["EMA20"], 2),
+                        "EMA50": round(result["EMA50"], 2),
+                        "VWAP": round(result["VWAP"], 2),
+                        "Volume Ratio": round(
+                            result["VolumeRatio"], 2
+                        )
                     })
+
         except Exception:
             pass
 
         progress.progress((i + 1) / len(STOCKS))
 
-    st.session_state.scan_results = pd.DataFrame(results)
-    status.success("Scanning completed!")
+    st.session_state["scanner_results"] = scanner_results
+    status.success("Scanner completed.")
 
-if st.session_state.scan_results is not None:
-    st.subheader("📊 NSE Stock Scanner")
+if "scanner_results" in st.session_state:
+    results = pd.DataFrame(
+        st.session_state["scanner_results"]
+    )
 
-    results = pd.DataFrame(st.session_state.scan_results)
-    if results.empty:
-        st.warning("Data available nahi hai. Thodi der baad try karein.")
+    if not results.empty:
+        st.dataframe(
+            results,
+            use_container_width=True,
+            hide_index=True
+        )
     else:
-        st.dataframe(results, use_container_width=True)
+        st.info(
+            "No stock data received. Try again later."
+        )
 
-        st.caption("BUY / SELL / WAIT educational indicator signals hain.")
 
-st.divider()
-st.subheader("🔍 Analyze Selected Stock")
+# Detailed stock analysis
+st.header("2. Multi-Timeframe Stock Analysis")
 
-selected = st.selectbox("Select Stock", list(STOCKS.keys()))
+st.write(f"Selected stock: **{selected_stock}**")
 
-if st.button("Analyze Selected Stock"):
-    try:
-        df = fetch_data(STOCKS[selected], period, interval)
+if st.button("🔍 Analyze Selected Stock"):
+    all_results = []
+    chart_data = {}
 
-        if df.empty:
-            st.error("Market data available nahi hai.")
+    for interval in INTERVALS:
+        try:
+            raw = get_data(
+                STOCKS[selected_stock], interval
+            )
+
+            if raw.empty:
+                continue
+
+            df = calculate_indicators(raw)
+            result = analyse(df)
+
+            if result:
+                all_results.append({
+                    "Interval": interval,
+                    "Signal": result["Signal"],
+                    "Score": result["Score"],
+                    "Price": round(result["Price"], 2),
+                    "RSI": round(result["RSI"], 2),
+                    "EMA20": round(result["EMA20"], 2),
+                    "EMA50": round(result["EMA50"], 2),
+                    "VWAP": round(result["VWAP"], 2)
+                })
+
+                chart_data[interval] = (df, result)
+
+        except Exception:
+            continue
+
+    st.session_state["multi_results"] = all_results
+    st.session_state["chart_data"] = chart_data
+
+if "multi_results" in st.session_state:
+    multi = pd.DataFrame(
+        st.session_state["multi_results"]
+    )
+
+    if not multi.empty:
+        st.subheader("Timeframe Comparison")
+
+        st.dataframe(
+            multi,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        if "chart_data" in st.session_state:
+            st.subheader("Selected Stock Indicators")
+
+            for interval, (df, result) in st.session_state[
+                "chart_data"
+            ].items():
+
+                with st.expander(
+                    f"{interval} - {result['Signal']} "
+                    f"({result['Score']}/100)",
+                    expanded=(interval == selected_interval)
+                ):
+                    st.write("Analysis reasons:")
+
+                    for reason in result["Reasons"]:
+                        st.write("• " + reason)
+
+                    fig = go.Figure()
+
+                    fig.add_trace(go.Scatter(
+                        x=df.index,
+                        y=df["Close"],
+                        name="Close"
+                    ))
+
+                    fig.add_trace(go.Scatter(
+                        x=df.index,
+                        y=df["EMA20"],
+                        name="EMA20"
+                    ))
+
+                    fig.add_trace(go.Scatter(
+                        x=df.index,
+                        y=df["EMA50"],
+                        name="EMA50"
+                    ))
+
+                    fig.add_trace(go.Scatter(
+                        x=df.index,
+                        y=df["VWAP"],
+                        name="Session VWAP"
+                    ))
+
+                    fig.update_layout(
+                        height=400,
+                        xaxis_title="Date",
+                        yaxis_title="Price",
+                        legend_title="Indicators"
+                    )
+
+                    st.plotly_chart(
+                        fig,
+                        use_container_width=True
+                    )
+    else:
+        st.info("No multi-timeframe data available.")
+
+
+# Backtesting
+st.header("3. Historical Backtesting")
+
+if st.button("📊 Run Backtest"):
+    raw = get_data(
+        STOCKS[selected_stock],
+        selected_interval
+    )
+
+    if raw.empty:
+        st.error("Market data unavailable.")
+    else:
+        df = calculate_indicators(raw)
+
+        result = backtest(df, cost_bps)
+
+        if result is None:
+            st.warning(
+                "Not enough historical data for backtesting."
+            )
         else:
-            df = add_indicators(df)
-            analysis = analyse_stock(df)
+            st.session_state["backtest_result"] = result
 
-            if analysis is None:
-                st.warning("Analysis ke liye sufficient data nahi hai.")
-            else:
-                st.subheader(f"{selected} Analysis")
+if "backtest_result" in st.session_state:
+    bt = st.session_state["backtest_result"]
 
-                c1, c2, c3 = st.columns(3)
-                c1.metric("Signal", analysis["Signal"])
-                c2.metric("Signal Score", f'{analysis["Score"]}/100')
-                c3.metric("Price", f'₹{analysis["Price"]}')
+    c1, c2 = st.columns(2)
 
-                c4, c5, c6 = st.columns(3)
-                c4.metric("RSI", analysis["RSI"])
-                c5.metric("EMA20", analysis["EMA20"])
-                c6.metric("EMA50", analysis["EMA50"])
+    c1.metric(
+        "Strategy Return",
+        f"{bt['strategy_return']:.2f}%"
+    )
 
-                c7, c8 = st.columns(2)
-                c7.metric("VWAP", analysis["VWAP"])
-                c8.metric("Volume Ratio", analysis["Volume Ratio"])
+    c2.metric(
+        "Buy & Hold Return",
+        f"{bt['buy_hold_return']:.2f}%"
+    )
 
-                st.write("**Analysis Reasons:**")
-                for reason in analysis["Reasons"]:
-                    st.write("•", reason)
+    c3, c4 = st.columns(2)
 
-                fig = go.Figure()
-                fig.add_trace(go.Scatter(
-                    x=df.index, y=df["Close"],
-                    name="Price"
-                ))
-                fig.add_trace(go.Scatter(
-                    x=df.index, y=df["EMA20"],
-                    name="EMA20"
-                ))
-                fig.add_trace(go.Scatter(
-                    x=df.index, y=df["EMA50"],
-                    name="EMA50"
-                ))
-                fig.add_trace(go.Scatter(
-                    x=df.index, y=df["VWAP"],
-                    name="VWAP"
-                ))
+    c3.metric(
+        "Completed Trades",
+        bt["trades"]
+    )
 
-                fig.update_layout(
-                    title=f"{selected} Price & Indicators",
-                    xaxis_title="Date",
-                    yaxis_title="Price",
-                    height=500
-                )
-                st.plotly_chart(fig, use_container_width=True)
+    c4.metric(
+        "Win Rate",
+        f"{bt['win_rate']:.2f}%"
+    )
 
-                st.divider()
-                st.subheader("🧪 Historical Backtesting")
-                st.caption(
-                    "Illustrative long-only strategy. "
-                    "Transaction costs, slippage and taxes are not included. "
-                    "Past results do not predict future performance."
-                )
+    c5, c6 = st.columns(2)
 
-                test_data, metrics = backtest(df)
+    pf = bt["profit_factor"]
 
-                a, b, c = st.columns(3)
-                a.metric("Strategy Return", f'{metrics["Strategy Return"]}%')
-                b.metric("Buy & Hold", f'{metrics["Buy & Hold Return"]}%')
-                c.metric("Entry Signals", metrics["Entry Signals"])
+    c5.metric(
+        "Profit Factor",
+        "∞" if np.isinf(pf) else f"{pf:.2f}"
+    )
 
-                d, e = st.columns(2)
-                d.metric("Positive Periods", f'{metrics["Positive Periods"]}%')
-                e.metric("Maximum Drawdown", f'{metrics["Max Drawdown"]}%')
+    c6.metric(
+        "Maximum Drawdown",
+        f"{bt['max_drawdown']:.2f}%"
+    )
 
-                chart = go.Figure()
-                chart.add_trace(go.Scatter(
-                    x=test_data.index,
-                    y=test_data["Equity"],
-                    name="Strategy"
-                ))
-                chart.add_trace(go.Scatter(
-                    x=test_data.index,
-                    y=test_data["BuyHold"],
-                    name="Buy & Hold"
-                ))
-                chart.update_layout(
-                    title="Historical Growth of ₹1 (before costs)",
-                    height=400
-                )
-                st.plotly_chart(chart, use_container_width=True)
+    equity_fig = go.Figure()
 
-    except Exception as error:
-        st.error(f"Analysis error: {error}")
+    equity_fig.add_trace(go.Scatter(
+        x=bt["data"].index,
+        y=bt["data"]["Equity"],
+        name="Strategy Equity"
+    ))
+
+    equity_fig.add_trace(go.Scatter(
+        x=bt["data"].index,
+        y=bt["data"]["BuyHold"],
+        name="Buy & Hold"
+    ))
+
+    equity_fig.update_layout(
+        title="Historical Equity Comparison",
+        xaxis_title="Date",
+        yaxis_title="Growth of 1 unit",
+        height=450
+    )
+
+    st.plotly_chart(
+        equity_fig,
+        use_container_width=True
+    )
+
+    st.caption(
+        "Backtest is a simplified historical simulation. "
+        "It does not include all taxes, charges, liquidity effects, "
+        "corporate actions or execution delays. "
+        "Open positions at the end are not counted as completed trades."
+    )
 
 st.divider()
+
 st.caption(
-    "KJ AI Trader 4.0 | Educational paper-trading project | "
-    "No real trades are executed."
+    "KJ AI Trader 5.0 | Educational paper analysis only | "
+    "Signal scores are not probabilities of profit."
 )
-st.caption(f"Last app update: {datetime.now().strftime('%d-%m-%Y %H:%M')}")
