@@ -252,8 +252,7 @@ if st.button("🔄 Fetch Market Data", type="primary"):
 if st.session_state.scan_results is not None:
     st.subheader("📊 NSE Stock Scanner")
 
-    results = st.session_state.scan_results
-
+    results = pd.DataFrame(st.session_state.scan_results)
     if results.empty:
         st.warning("Data available nahi hai. Thodi der baad try karein.")
     else:
