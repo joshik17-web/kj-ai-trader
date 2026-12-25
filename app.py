@@ -470,7 +470,25 @@ if "multi_results" in st.session_state:
             use_container_width=True,
             hide_index=True
         )
+        buy_count = int((multi["Signal"] == "BUY").sum())
+        sell_count = int((multi["Signal"] == "SELL").sum())
+        wait_count = int((multi["Signal"] == "WAIT").sum())
 
+        st.subheader("Overall Multi-Timeframe Summary")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("BUY", buy_count)
+        c2.metric("SELL", sell_count)
+        c3.metric("WAIT", wait_count)
+
+        if buy_count >= 2 and buy_count > sell_count:
+            overall = "BULLISH"
+        elif sell_count >= 2 and sell_count > buy_count:
+            overall = "BEARISH"
+        else:
+            overall = "MIXED"
+
+        st.header("Overall Status: " + overall)
         if "chart_data" in st.session_state:
             st.subheader("Selected Stock Indicators")
 
