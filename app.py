@@ -6,9 +6,12 @@ import plotly.graph_objects as go
 import io
 import zipfile
 
-st.set_page_config(page_title="KJ AI Trader 11.18", page_icon="📈", layout="wide")
-st.title("📈 KJ AI Trader 11.18")
-st.caption("Exit Optimization Research | Trade Diagnostics | Historical Virtual Simulation Only")
+st.set_page_config(page_title="KJ AI Trader 11.19", page_icon="📈", layout="wide")
+st.title("📈 KJ AI Trader 11.19 — November Window Test")
+st.caption("November 2026 Portfolio Replay | OLD BASELINE vs NEW EMA50 ATR | Historical Virtual Simulation Only")
+
+TEST_START_DATE = pd.Timestamp("2026-11-01")
+TEST_END_DATE = pd.Timestamp("2026-11-30")
 
 STOCKS = {
     "RELIANCE": "RELIANCE.NS",
@@ -138,6 +141,7 @@ def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pc
     if not usable:
         return None
     calendars = sorted(set().union(*[set(df.index) for df in usable.values()]))
+    calendars = [d for d in calendars if TEST_START_DATE <= pd.Timestamp(d) <= TEST_END_DATE]
     if len(calendars) < 2:
         return None
     sig = {}
@@ -148,7 +152,7 @@ def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pc
     fee_rate = bps / 10000.0
     trailing_mode = entry_strategy == "HYBRID"
     cash, positions, trades, equity_rows = float(starting_capital), {}, [], []
-    stock_order = sorted(usable)
+    stock_order = sorted(usable)  # deterministic alphabetical tie-break for simultaneous signals
 
     def close_position(stock, date, price, reason):
         nonlocal cash
@@ -216,7 +220,8 @@ def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pc
             for held, pos in positions.items():
                 hdf = sig[held]["data"]
                 if date in hdf.index:
-                    marked_equity += pos["qty"] * float(hdf.loc[date,"Close"])
+                    # Entry sizing occurs at today's open; do not use today's future close.
+                    marked_equity += pos["qty"] * float(hdf.loc[date,"Open"])
             risk_cash = max(0.0, marked_equity*risk_pct/100)
             allocation_cash = max(0.0, marked_equity*allocation_pct/100)
             stop_distance = (3 if trailing_mode else stop_atr_multiplier)*prev_atr
@@ -260,7 +265,7 @@ def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pc
         df = sig[stock]["data"]
         available = df[df.index <= final_date]
         if not available.empty:
-            close_position(stock,final_date,float(available.Close.iloc[-1]),"END OF DATA")
+            close_position(stock,final_date,float(available.Close.iloc[-1]),"NOVEMBER MONTH-END LIQUIDATION")
     if equity_rows:
         equity_rows[-1] = (final_date,cash,0)
     equity = pd.DataFrame(equity_rows,columns=["Date","Equity","Open Positions"])
@@ -449,24 +454,26 @@ def create_zip(state):
     with zipfile.ZipFile(mem,"w",zipfile.ZIP_DEFLATED) as z:
         for key,frame in state["reports"].items():
             if isinstance(frame,pd.DataFrame) and not frame.empty:
-                z.writestr(f"11_18_{key}.csv",frame.to_csv(index=False).encode("utf-8"))
+                z.writestr(f"11_19_{key}.csv",frame.to_csv(index=False).encode("utf-8"))
         z.writestr("README.txt",
-            "KJ AI Trader 11.18\nHistorical virtual simulation only. No broker connection or live orders.\n"
+            "KJ AI Trader 11.19 — November 2026\nHistorical virtual simulation only. No broker connection or live orders.\n"
             "11.17 exit tests are retained. NEW EMA50 stop variants change ATR stop distance to 1.5x, 2.0x and 2.5x; target remains 2R. Results depend on data and simulation assumptions.")
     mem.seek(0)
     return mem.getvalue()
 
 
 # SIDEBAR
-st.sidebar.header("11.18 Research Settings")
-period_label=st.sidebar.selectbox("Historical period",list(PERIODS),index=3)
+st.sidebar.header("11.19 November Test Settings")
+period_label = "10 Years (indicator warm-up)"
+st.sidebar.info("Test window: 01-Nov-2026 to 30-Nov-2026")
+st.sidebar.caption("10-year daily history is loaded so EMA200 and other indicators have sufficient pre-test warm-up data.")
 capital=st.sidebar.number_input("Starting virtual capital (₹)",10000,10000000,100000,10000)
 risk=st.sidebar.slider("Selected risk budget per trade (%)",0.25,3.0,1.0,0.25)
 allocation=st.sidebar.slider("Maximum allocation per stock (%)",5,50,20,5)
 base_cost=st.sidebar.number_input("Transaction cost per side (BPS)",0,100,10,1)
-run=st.sidebar.button("RUN 11.18 RESEARCH",type="primary",use_container_width=True)
+run=st.sidebar.button("RUN NOVEMBER 2026 TEST",type="primary",use_container_width=True)
 st.sidebar.caption("Historical virtual simulation only. No broker connection or live orders.")
-st.info("11.18 preserves all six 11.17 exit configurations and adds NEW EMA50 ATR stop tests, losing-streak analysis and stock-level OLD vs NEW EMA50 comparison. Entry conditions, ATR stop mechanics, target mechanics, risk, allocation and costs remain unchanged within each matching strategy family.")
+st.info("11.19 runs only 01-Nov-2026 through 30-Nov-2026, using 10 years of daily data for indicator warm-up. It preserves all six 11.17 exit configurations and adds NEW EMA50 ATR stop tests, losing-streak analysis and stock-level OLD vs NEW EMA50 comparison. Entry conditions, ATR stop mechanics, target mechanics, risk, allocation and costs remain unchanged within each matching strategy family.")
 
 if run:
     data_map,errors={},{}
@@ -475,7 +482,7 @@ if run:
     for n,(stock,symbol) in enumerate(STOCKS.items(),1):
         status.write(f"Loading {stock}...")
         try:
-            frame=load_data(symbol,PERIODS[period_label])
+            frame=load_data(symbol,"10y")
             if frame.empty: errors[stock]="Data unavailable or insufficient history."
             else: data_map[stock]=frame
         except Exception as exc: errors[stock]=str(exc)[:180]
@@ -639,7 +646,7 @@ if run:
             stock_ranking=stock_ranking.sort_values(["Test","Quality Score"],ascending=[True,False]).reset_index(drop=True)
             stock_ranking.insert(0,"Rank",stock_ranking.groupby("Test").cumcount()+1)
 
-        settings={"Version":"11.18","Period":period_label,"Starting capital ₹":capital,
+        settings={"Version":"11.19","Test Window":"2026-11-01 to 2026-11-30","Warm-up History":"10y","Starting capital ₹":capital,
             "Selected risk %":risk,"Maximum allocation %":allocation,
             "Transaction cost BPS/side":base_cost,"Loaded stocks":", ".join(data_map)}
         reports={
@@ -683,7 +690,7 @@ if run:
             "reports":reports}
         st.session_state["r1118"]=state
         progress.progress(1.0)
-        status.success("11.18 RESEARCH COMPLETED.")
+        status.success("NOVEMBER 2026 TEST COMPLETED.")
 
 state=st.session_state.get("r1118")
 if state:
@@ -772,15 +779,15 @@ if state:
         if frame is not None:
             st.download_button(f"Download {key.replace('_',' ').title()}",
                 data=frame.to_csv(index=False).encode("utf-8"),
-                file_name=f"11_18_{key}.csv",mime="text/csv",use_container_width=True)
-    st.download_button("📦 DOWNLOAD ALL 11.18 REPORTS — ZIP",
-        data=create_zip(state),file_name="KJ_AI_Trader_11_18_Complete_Research.zip",
+                file_name=f"11_19_{key}.csv",mime="text/csv",use_container_width=True)
+    st.download_button("📦 DOWNLOAD ALL 11.19 REPORTS — ZIP",
+        data=create_zip(state),file_name="KJ_AI_Trader_11_19_November_2026_Reports.zip",
         mime="application/zip",type="primary",use_container_width=True)
     if state["errors"]:
         st.header("Data Warnings")
         for stock,msg in state["errors"].items(): st.warning(f"{stock}: {msg}")
 else:
-    st.info("Settings select karke RUN 11.18 RESEARCH dabayein.")
+    st.info("Settings check karke RUN NOVEMBER 2026 TEST dabayein.")
 
 st.divider()
-st.caption("KJ AI Trader 11.18 — Educational historical simulation only. No broker connection or live orders. Signals use the previous completed daily bar and entries use the next available open. Stop-first assumption applies when daily OHLC touches both stop and target. Costs are fixed BPS per side. Slippage, taxes, liquidity, corporate actions, data errors and actual execution may differ.")
+st.caption("KJ AI Trader 11.19 — Educational historical simulation only. No broker connection or live orders. Signals use the previous completed daily bar and entries use the next available open. Simultaneous entries are processed alphabetically; cash is reserved sequentially and cannot be allocated twice. Stop-first assumption applies when daily OHLC touches both stop and target. Costs are fixed BPS per side. Slippage, taxes, liquidity, corporate actions, data errors and actual execution may differ.")
