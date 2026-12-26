@@ -363,9 +363,27 @@ def backtest(
         cash / initial_capital - 1
     ) * 100
 
+        buy_hold_investment = initial_capital * (allocation_pct / 100)
+
+    buy_hold_shares = int(
+        buy_hold_investment / df["Close"].iloc[0]
+    )
+
+    buy_hold_cost = (
+        buy_hold_shares
+        * df["Close"].iloc[0]
+        * cost_rate
+    )
+
+    buy_hold_final = (
+        initial_capital
+        - buy_hold_investment
+        + buy_hold_shares * df["Close"].iloc[-1]
+        - buy_hold_cost
+    )
+
     buy_hold_return = (
-        df["Close"].iloc[-1] /
-        df["Close"].iloc[0] - 1
+        (buy_hold_final / initial_capital) - 1
     ) * 100
 
     return {
