@@ -54,12 +54,31 @@ def get_data(ticker, period):
     if df.empty:
         raise ValueError("No market data available")
 
+    # Handle yfinance MultiIndex columns
     if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+
+        if "Close" in df.columns.get_level_values(0):
+            df.columns = df.columns.get_level_values(0)
+
+        elif "Close" in df.columns.get_level_values(1):
+            df.columns = df.columns.get_level_values(1)
+
+        else:
+            raise ValueError("Unable to read market data columns")
 
     required = [
         "Open", "High", "Low", "Close", "Volume"
     ]
+
+    missing = [
+        col for col in required
+        if col not in df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Missing market data columns: {missing}"
+        )
 
     df = df[required].copy()
 
@@ -71,9 +90,7 @@ def get_data(ticker, period):
     df.dropna(inplace=True)
 
     if len(df) < 250:
-        raise ValueError(
-            "Insufficient historical data"
-        )
+        raise ValueError("Insufficient historical data")
 
     # EMA INDICATORS
 
@@ -94,19 +111,16 @@ def get_data(ticker, period):
     delta = df["Close"].diff()
 
     gain = delta.clip(lower=0).ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     loss = (-delta.clip(upper=0)).ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     rs = gain / loss.replace(0, np.nan)
 
-    df["RSI"] = 100 - (
-        100 / (1 + rs)
-    )
-
+    df["RSI"] = 100 - (100 / (1 + rs))
     df["RSI"] = df["RSI"].fillna(50)
 
     # ATR
@@ -121,14 +135,12 @@ def get_data(ticker, period):
     ).max(axis=1)
 
     df["ATR"] = tr.ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     # VOLUME
 
-    df["VolumeAvg"] = df["Volume"].rolling(
-        20
-    ).mean()
+    df["VolumeAvg"] = df["Volume"].rolling(20).mean()
 
     df["VolumeRatio"] = (
         df["Volume"] /
@@ -172,22 +184,15 @@ def finish_trade(
 
     entry = position["entry"]
     qty = position["qty"]
-
     entry_fee = position["entry_fee"]
 
     exit_value = exit_price * qty
-
     exit_fee = exit_value * cost_rate
 
-    gross = (
-        exit_price - entry
-    ) * qty
+    gross = (exit_price - entry) * qty
+    net = gross - entry_fee - exit_fee
 
-    net = (
-        gross - entry_fee - exit_fee
-    )
-
-    # Purchase amount was already deducted.
+    # Purchase amount was deducted at entry.
     # Add sale proceeds after exit charges.
 
     cash += exit_value - exit_fee
@@ -223,9 +228,7 @@ def backtest(
 ):
 
     if df.empty or len(df) < 2:
-        raise ValueError(
-            "Insufficient data for backtesting"
-        )
+        raise ValueError("Insufficient data for backtesting")
 
     if initial_capital <= 0:
         raise ValueError("Invalid capital")
@@ -234,16 +237,12 @@ def backtest(
         raise ValueError("Invalid risk percentage")
 
     if not 0 < allocation_pct <= 100:
-        raise ValueError(
-            "Invalid allocation percentage"
-        )
+        raise ValueError("Invalid allocation percentage")
 
     cash = float(initial_capital)
-
     cost_rate = cost_bps / 10000
 
     position = None
-
     trades = []
     equity_points = []
 
@@ -252,18 +251,14 @@ def backtest(
         "Equity": cash
     })
 
-    # ======================================
     # DAILY BACKTEST LOOP
-    # ======================================
 
     for i in range(1, len(df)):
 
         row = df.iloc[i]
         prev = df.iloc[i - 1]
 
-        # ==================================
         # BUY LOGIC
-        # ==================================
 
         if position is None and bool(prev["BUY"]):
 
@@ -278,18 +273,13 @@ def backtest(
             ):
 
                 stop = entry - (2 * atr)
-
                 risk_per_share = entry - stop
 
-                target = entry + (
-                    2 * risk_per_share
-                )
+                target = entry + (2 * risk_per_share)
 
                 if risk_per_share > 0:
 
-                    risk_amount = (
-                        cash * risk_pct / 100
-                    )
+                    risk_amount = cash * risk_pct / 100
 
                     max_allocation = (
                         cash * allocation_pct / 100
@@ -304,8 +294,7 @@ def backtest(
                     )
 
                     qty_affordable = int(
-                        cash /
-                        (entry * (1 + cost_rate))
+                        cash / (entry * (1 + cost_rate))
                     )
 
                     qty = min(
@@ -317,14 +306,9 @@ def backtest(
                     if qty > 0:
 
                         investment = entry * qty
+                        entry_fee = investment * cost_rate
 
-                        entry_fee = (
-                            investment * cost_rate
-                        )
-
-                        cash -= (
-                            investment + entry_fee
-                        )
+                        cash -= investment + entry_fee
 
                         position = {
                             "entry": entry,
@@ -335,9 +319,7 @@ def backtest(
                             "entry_fee": entry_fee
                         }
 
-        # ==================================
         # SELL LOGIC
-        # ==================================
 
         if position is not None:
 
@@ -352,8 +334,8 @@ def backtest(
             exit_price = None
             reason = None
 
-            # Stop has priority when both
-            # stop and target are touched.
+            # Stop has priority when both levels
+            # are touched within the same daily candle.
 
             if day_open <= stop:
 
@@ -397,15 +379,12 @@ def backtest(
 
                 position = None
 
-        # ==================================
         # EQUITY CALCULATION
-        # ==================================
 
         if position is not None:
 
             market_value = (
-                float(row["Close"])
-                * position["qty"]
+                float(row["Close"]) * position["qty"]
             )
 
             estimated_exit_fee = (
@@ -427,15 +406,11 @@ def backtest(
             "Equity": equity
         })
 
-    # ======================================
     # CLOSE FINAL OPEN POSITION
-    # ======================================
 
     if position is not None:
 
-        final_price = float(
-            df["Close"].iloc[-1]
-        )
+        final_price = float(df["Close"].iloc[-1])
 
         cash = finish_trade(
             position,
@@ -448,67 +423,36 @@ def backtest(
         )
 
         position = None
-
         equity_points[-1]["Equity"] = cash
 
-    # ======================================
     # PERFORMANCE METRICS
-    # ======================================
 
     trade_df = pd.DataFrame(trades)
-
     equity_df = pd.DataFrame(equity_points)
 
-    # MAXIMUM DRAWDOWN
-
     values = equity_df["Equity"]
-
     peak = values.cummax()
 
-    drawdown = (
-        values / peak - 1
-    ) * 100
-
-    max_drawdown = float(
-        drawdown.min()
-    )
-
-    # WIN RATE AND PROFIT FACTOR
+    drawdown = (values / peak - 1) * 100
+    max_drawdown = float(drawdown.min())
 
     if not trade_df.empty:
 
-        wins = trade_df[
-            trade_df["P&L"] > 0
-        ]
-
-        losses = trade_df[
-            trade_df["P&L"] < 0
-        ]
+        wins = trade_df[trade_df["P&L"] > 0]
+        losses = trade_df[trade_df["P&L"] < 0]
 
         win_rate = (
             len(wins) / len(trade_df)
         ) * 100
 
-        gross_profit = float(
-            wins["P&L"].sum()
-        )
-
-        gross_loss = abs(
-            float(losses["P&L"].sum())
-        )
+        gross_profit = float(wins["P&L"].sum())
+        gross_loss = abs(float(losses["P&L"].sum()))
 
         if gross_loss > 0:
-
-            profit_factor = (
-                gross_profit / gross_loss
-            )
-
+            profit_factor = gross_profit / gross_loss
         elif gross_profit > 0:
-
             profit_factor = float("inf")
-
         else:
-
             profit_factor = 0
 
         average_trade = float(
@@ -527,42 +471,24 @@ def backtest(
         cash / initial_capital - 1
     ) * 100
 
-    # ======================================
     # BUY AND HOLD BENCHMARK
-    # ======================================
 
     buy_hold_investment = (
-        initial_capital
-        * allocation_pct / 100
+        initial_capital * allocation_pct / 100
     )
 
-    first_price = float(
-        df["Close"].iloc[0]
-    )
-
-    last_price = float(
-        df["Close"].iloc[-1]
-    )
+    first_price = float(df["Close"].iloc[0])
+    last_price = float(df["Close"].iloc[-1])
 
     buy_hold_shares = int(
         buy_hold_investment / first_price
     )
 
-    actual_investment = (
-        buy_hold_shares * first_price
-    )
+    actual_investment = buy_hold_shares * first_price
+    entry_cost = actual_investment * cost_rate
 
-    entry_cost = (
-        actual_investment * cost_rate
-    )
-
-    exit_value = (
-        buy_hold_shares * last_price
-    )
-
-    exit_cost = (
-        exit_value * cost_rate
-    )
+    exit_value = buy_hold_shares * last_price
+    exit_cost = exit_value * cost_rate
 
     buy_hold_final = (
         initial_capital
@@ -575,10 +501,6 @@ def backtest(
     buy_hold_return = (
         buy_hold_final / initial_capital - 1
     ) * 100
-
-    # ======================================
-    # RETURN RESULTS
-    # ======================================
 
     return {
         "final_capital": cash,
@@ -637,8 +559,9 @@ cost_bps = st.sidebar.number_input(
     step=1
 )
 
+
 # ==========================================
-# STOCK UNIVERSE
+# STOCK UNIVERSE DISPLAY
 # ==========================================
 
 st.subheader("Selected Stock Universe")
@@ -648,6 +571,7 @@ st.write(" | ".join(STOCKS.keys()))
 st.caption(
     f"Selected historical period: {period.upper()}"
 )
+
 
 # ==========================================
 # RUN ALL BACKTESTS
@@ -663,23 +587,15 @@ if st.button(
     errors = {}
 
     progress = st.progress(0)
-
     status = st.empty()
 
-    for i, (name, ticker) in enumerate(
-        STOCKS.items()
-    ):
+    for i, (name, ticker) in enumerate(STOCKS.items()):
 
-        status.write(
-            f"Testing {name}..."
-        )
+        status.write(f"Testing {name}...")
 
         try:
 
-            data = get_data(
-                ticker,
-                period
-            )
+            data = get_data(ticker, period)
 
             result = backtest(
                 data,
@@ -703,14 +619,10 @@ if st.button(
         )
 
     st.session_state["kj11_results"] = results
-
     st.session_state["kj11_errors"] = errors
-
     st.session_state["kj11_period"] = period
 
-    status.success(
-        "Backtesting completed!"
-    )
+    status.success("Backtesting completed!")
 
 
 # ==========================================
@@ -750,37 +662,28 @@ if "kj11_results" in st.session_state:
         for name, item in results.items():
 
             r = item["result"]
-
             pf = r["profit_factor"]
 
             summary.append({
-
                 "Stock": name,
-
                 "Strategy Return %": round(
                     r["strategy_return"], 2
                 ),
-
                 "Buy & Hold %": round(
                     r["buy_hold_return"], 2
                 ),
-
                 "Final Capital": round(
                     r["final_capital"], 2
                 ),
-
                 "Trades": r["trades"],
-
                 "Win Rate %": round(
                     r["win_rate"], 2
                 ),
-
                 "Profit Factor": (
                     "Infinity"
                     if np.isinf(pf)
                     else round(pf, 2)
                 ),
-
                 "Max Drawdown %": round(
                     r["max_drawdown"], 2
                 )
@@ -821,21 +724,16 @@ if "kj11_results" in st.session_state:
             f"{avg_return:.2f}%"
         )
 
-    # ======================================
     # DATA ERRORS
-    # ======================================
 
     if errors:
 
         st.divider()
-
         st.subheader("⚠️ Data Errors")
 
         for name, error in errors.items():
 
-            st.error(
-                f"{name}: {error}"
-            )
+            st.error(f"{name}: {error}")
 
     # ======================================
     # INDIVIDUAL STOCK ANALYSIS
@@ -843,9 +741,7 @@ if "kj11_results" in st.session_state:
 
     st.divider()
 
-    st.header(
-        "📊 Individual Stock Analysis"
-    )
+    st.header("📊 Individual Stock Analysis")
 
     selected = st.selectbox(
         "Select Stock",
@@ -853,108 +749,146 @@ if "kj11_results" in st.session_state:
         key="individual_stock_v11"
     )
 
-    st.write(
-        "Selected Stock:", selected
+    st.write("Selected Stock:", selected)
+
+    if result_period == period and selected in results:
+
+        item = results[selected]
+        r = item["result"]
+
+        st.subheader(f"{selected} Performance")
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+            "Strategy Return",
+            f'{r["strategy_return"]:.2f}%'
+        )
+
+        b.metric(
+            "Buy & Hold Return",
+            f'{r["buy_hold_return"]:.2f}%'
+        )
+
+        c.metric(
+            "Final Capital",
+            f'₹{r["final_capital"]:,.2f}'
+        )
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+            "Completed Trades",
+            r["trades"]
+        )
+
+        b.metric(
+            "Win Rate",
+            f'{r["win_rate"]:.2f}%'
+        )
+
+        pf = r["profit_factor"]
+
+        c.metric(
+            "Profit Factor",
+            "Infinity"
+            if np.isinf(pf)
+            else f"{pf:.2f}"
+        )
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+            "Maximum Drawdown",
+            f'{r["max_drawdown"]:.2f}%'
+        )
+
+        b.metric(
+            "Average Trade",
+            f'{r["average_trade"]:.2f}%'
+        )
+
+        c.metric(
+            "Open Position",
+            "NO"
+        )
+
+        # ==================================
+        # EQUITY CURVE
+        # ==================================
+
+        st.subheader("Equity Curve")
+
+        eq = r["equity_curve"]
+
+        if not eq.empty:
+
+            fig = go.Figure()
+
+            fig.add_trace(
+                go.Scatter(
+                    x=eq["Date"],
+                    y=eq["Equity"],
+                    mode="lines",
+                    name="Strategy Equity"
+                )
+            )
+
+            fig.update_layout(
+                xaxis_title="Date",
+                yaxis_title="Capital (₹)",
+                template="plotly_dark",
+                hovermode="x unified"
+            )
+
+            st.plotly_chart(
+                fig,
+                use_container_width=True
+            )
+
+        # ==================================
+        # TRADE HISTORY
+        # ==================================
+
+        st.divider()
+
+        st.subheader("📜 Trade History")
+
+        history = r["trade_history"]
+
+        if not history.empty:
+
+            st.dataframe(
+                history,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            csv = history.to_csv(
+                index=False
+            ).encode("utf-8-sig")
+
+            st.download_button(
+                label="📥 Download Trade History CSV",
+                data=csv,
+                file_name=f"{selected}_trade_history.csv",
+                mime="text/csv"
+            )
+
+        else:
+
+            st.info(
+                "No completed trades found for this stock."
+            )
+
+    elif result_period == period:
+
+        st.info(
+            f"No successful backtest result available for {selected}."
+        )
+
+else:
+
+    st.info(
+        "Click RUN ALL 5 STOCK BACKTESTS to begin."
     )
-
-    if result_period == period:
-
-        if selected in results:
-
-            item = results[selected]
-
-            r = item["result"]
-
-            st.subheader(
-                f"{selected} Performance"
-            )
-
-            a, b, c = st.columns(3)
-
-            a.metric(
-                "Strategy Return",
-                f'{r["strategy_return"]:.2f}%'
-            )
-
-            b.metric(
-                "Buy & Hold Return",
-                f'{r["buy_hold_return"]:.2f}%'
-            )
-
-            c.metric(
-                "Final Capital",
-                f'₹{r["final_capital"]:,.2f}'
-            )
-
-            a, b, c = st.columns(3)
-
-            a.metric(
-                "Completed Trades",
-                r["trades"]
-            )
-
-            b.metric(
-                "Win Rate",
-                f'{r["win_rate"]:.2f}%'
-            )
-
-            pf = r["profit_factor"]
-
-            c.metric(
-                "Profit Factor",
-                "Infinity"
-                if np.isinf(pf)
-                else f"{pf:.2f}"
-            )
-
-            a, b, c = st.columns(3)
-
-            a.metric(
-                "Maximum Drawdown",
-                f'{r["max_drawdown"]:.2f}%'
-            )
-
-            b.metric(
-                "Average Trade",
-                f'{r["average_trade"]:.2f}%'
-            )
-
-            c.metric(
-                "Open Position",
-                "NO"
-            )
-
-            # ==================================
-            # EQUITY CURVE
-            # ==================================
-
-            st.subheader(
-                "Equity Curve"
-            )
-
-            eq = r["equity_curve"]
-
-            if not eq.empty:
-
-                fig = go.Figure()
-
-                fig.add_trace(
-                    go.Scatter(
-                        x=eq["Date"],
-                        y=eq["Equity"],
-                        mode="lines",
-                        name="Strategy Equity"
-                    )
-                )
-
-                fig.update_layout(
-                    xaxis_title="Date",
-                    yaxis_title="Capital (₹)",
-                    template="plotly_dark",
-                    hovermode="x unified"
-                )
-
-                                st.plotly_chart(
-                    fig,
-                    use_container_width=True
-                )
