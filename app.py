@@ -1,51 +1,56 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="KJ AI Trader 11.5", page_icon="📈", layout="wide")
-st.title("📈 KJ AI Trader 11.5")
-st.caption("7-Stock Historical Backtesting | OLD vs NEW vs CONSISTENCY vs HYBRID | Educational use only")
+st.set_page_config(page_title="KJ AI Trader 11.6", page_icon="📈", layout="wide")
+st.title("📈 KJ AI Trader 11.6")
+st.caption("Focused 4-Stock Historical Research | OLD vs NEW vs HYBRID | Individual + Shared-Capital Portfolio Backtest")
 
+# Focused research universe selected from the user's prior historical results.
 STOCKS = {
-    "RELIANCE": "RELIANCE.NS", "LT": "LT.NS", "HDFC BANK": "HDFCBANK.NS",
-    "SBI": "SBIN.NS", "TCS": "TCS.NS", "BHARTI AIRTEL": "BHARTIARTL.NS",
-    "SUN PHARMA": "SUNPHARMA.NS"
+    "RELIANCE": "RELIANCE.NS",
+    "SBI": "SBIN.NS",
+    "BHARTI AIRTEL": "BHARTIARTL.NS",
+    "SUN PHARMA": "SUNPHARMA.NS",
 }
 PERIODS = {"1 Year": "1y", "2 Years": "2y", "5 Years": "5y", "10 Years": "10y"}
-STRATEGIES = ["OLD", "NEW", "CONSISTENCY", "HYBRID"]
+STRATEGIES = ["OLD", "NEW", "HYBRID"]
 
-st.sidebar.header("⚙️ Backtest Settings")
+st.sidebar.header("⚙️ Historical Backtest Settings")
 period_name = st.sidebar.selectbox("Historical Period", list(PERIODS), index=3)
-capital = st.sidebar.number_input("Starting Capital (₹)", 10000, 10000000, 100000, 10000)
+capital = st.sidebar.number_input("Combined Starting Capital (₹)", 10000, 10000000, 100000, 10000)
 risk_pct = st.sidebar.slider("Risk Per Trade (%)", 0.25, 3.0, 1.0, 0.25)
-allocation_pct = st.sidebar.slider("Maximum Capital Allocation (%)", 5, 100, 20, 5)
+allocation_pct = st.sidebar.slider("Maximum Allocation Per Stock (%)", 5, 50, 20, 5)
 cost_bps = st.sidebar.number_input("Transaction Cost Per Side (BPS)", 0, 100, 10, 1)
-run_button = st.sidebar.button("🚀 RUN 7-STOCK BACKTEST", type="primary", use_container_width=True)
-st.sidebar.caption("Historical simulation only. No live trading or order execution.")
+run_button = st.sidebar.button("🚀 RUN 4-STOCK BACKTEST", type="primary", use_container_width=True)
+st.sidebar.caption("Historical simulation only. No live prices, orders, or brokerage connection.")
 
 def calculate_indicators(df):
     df = df.copy()
     for span in (20, 50, 200):
         df[f"EMA{span}"] = df["Close"].ewm(span=span, adjust=False).mean()
+
     delta = df["Close"].diff()
-    gain, loss = delta.clip(lower=0), -delta.clip(upper=0)
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
     avg_gain = gain.ewm(alpha=1/14, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1/14, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0, np.nan)
     df["RSI"] = 100 - 100 / (1 + rs)
+
     tr = pd.concat([
         df["High"] - df["Low"],
         (df["High"] - df["Close"].shift()).abs(),
         (df["Low"] - df["Close"].shift()).abs()
     ], axis=1).max(axis=1)
     df["ATR"] = tr.ewm(alpha=1/14, adjust=False).mean()
-    df["VolumeAvg"] = df["Volume"].rolling(20).mean()
-    df["VolumeRatio"] = df["Volume"] / df["VolumeAvg"].replace(0, np.nan)
 
-    # Directional movement: preserve raw values before applying mutually exclusive filters.
+    volume_avg = df["Volume"].rolling(20).mean()
+    df["VolumeRatio"] = df["Volume"] / volume_avg.replace(0, np.nan)
+
+    # Calculate +DM and -DM from the original directional moves.
     up_move = df["High"].diff()
     down_move = -df["Low"].diff()
     plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
@@ -54,8 +59,8 @@ def calculate_indicators(df):
     minus_di = 100 * minus_dm.ewm(alpha=1/14, adjust=False).mean() / df["ATR"].replace(0, np.nan)
     dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
     df["ADX"] = dx.ewm(alpha=1/14, adjust=False).mean()
+
     df["EMA50_Rising"] = df["EMA50"] > df["EMA50"].shift(5)
-    df["ADX_Rising"] = df["ADX"] >= df["ADX"].shift(3)
     return df.replace([np.inf, -np.inf], np.nan).dropna()
 
 @st.cache_data(ttl=3600)
@@ -64,58 +69,116 @@ def download_stock_data(symbol, period):
     if df is None or df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
+        # yfinance may return either (Price, Ticker) or (Ticker, Price).
         if "Close" in df.columns.get_level_values(0):
             df.columns = df.columns.get_level_values(0)
-        else:
+        elif "Close" in df.columns.get_level_values(1):
             df.columns = df.columns.get_level_values(1)
     required = ["Open", "High", "Low", "Close", "Volume"]
-    if not all(c in df.columns for c in required):
+    if not all(col in df.columns for col in required):
         return pd.DataFrame()
     df = df[required].copy()
-    for c in required:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df.dropna()
     if len(df) < 220:
         return pd.DataFrame()
     return calculate_indicators(df)
 
 def get_signals(df, strategy):
-    # NEW entry rules are shared by NEW and HYBRID.
-    new_buy = (
-        (df["Close"] > df["EMA200"]) & (df["Close"] > df["EMA50"]) &
-        (df["EMA20"] > df["EMA50"]) & (df["EMA50"] > df["EMA200"]) &
-        df["EMA50_Rising"] & df["RSI"].between(52, 67) &
-        (df["VolumeRatio"] >= 0.9) & (df["ADX"] >= 18)
-    )
     below20 = df["Close"] < df["EMA20"]
-    two_below = below20 & below20.shift(1).fillna(False)
+    two_below20 = below20 & below20.shift(1).fillna(False)
     consistency_exit = (
-        (df["Close"] < df["EMA50"]) | two_below | (df["RSI"] < 40)
+        (df["Close"] < df["EMA50"]) |
+        two_below20 |
+        (df["RSI"] < 40)
     )
+
     if strategy == "OLD":
         buy = (
-            (df["Close"] > df["EMA200"]) & (df["EMA20"] > df["EMA50"]) &
-            (df["EMA50"] > df["EMA200"]) & df["RSI"].between(50, 68) &
+            (df["Close"] > df["EMA200"]) &
+            (df["EMA20"] > df["EMA50"]) &
+            (df["EMA50"] > df["EMA200"]) &
+            df["RSI"].between(50, 68) &
             (df["VolumeRatio"] >= 0.8)
         )
-        exit_signal = (df["Close"] < df["EMA20"]) | (df["RSI"] < 45)
-    elif strategy in ("NEW", "HYBRID"):
-        buy = new_buy
-        if strategy == "NEW":
-            exit_signal = two_below | (df["RSI"] < 42)
-        else:
-            exit_signal = consistency_exit
-    else:
+        exit_signal = below20 | (df["RSI"] < 45)
+
+    elif strategy == "NEW":
         buy = (
-            (df["Close"] > df["EMA200"]) & (df["Close"] > df["EMA50"]) &
-            (df["EMA20"] > df["EMA50"]) & (df["EMA50"] > df["EMA200"]) &
-            df["EMA50_Rising"] & df["RSI"].between(53, 68) &
-            (df["VolumeRatio"] >= 0.9) & (df["ADX"] >= 20) & df["ADX_Rising"]
+            (df["Close"] > df["EMA200"]) &
+            (df["Close"] > df["EMA50"]) &
+            (df["EMA20"] > df["EMA50"]) &
+            (df["EMA50"] > df["EMA200"]) &
+            df["EMA50_Rising"] &
+            df["RSI"].between(52, 67) &
+            (df["VolumeRatio"] >= 0.9) &
+            (df["ADX"] >= 18)
+        )
+        exit_signal = two_below20 | (df["RSI"] < 42)
+
+    else:  # HYBRID: NEW entry + CONSISTENCY exit
+        buy = (
+            (df["Close"] > df["EMA200"]) &
+            (df["Close"] > df["EMA50"]) &
+            (df["EMA20"] > df["EMA50"]) &
+            (df["EMA50"] > df["EMA200"]) &
+            df["EMA50_Rising"] &
+            df["RSI"].between(52, 67) &
+            (df["VolumeRatio"] >= 0.9) &
+            (df["ADX"] >= 18)
         )
         exit_signal = consistency_exit
+
     return buy.fillna(False), exit_signal.fillna(False)
 
-def run_backtest(df, strategy, starting_capital, risk, allocation, bps):
+def summarize_backtest(equity, trades, starting_capital, buy_hold_return, yearly):
+    if equity.empty:
+        return None
+    final_equity = float(equity["Equity"].iloc[-1])
+    total_return = (final_equity / starting_capital - 1) * 100
+    trade_df = pd.DataFrame(trades)
+    if not trade_df.empty:
+        wins = trade_df[trade_df["Net P&L"] > 0]
+        losses = trade_df[trade_df["Net P&L"] < 0]
+        win_rate = len(wins) / len(trade_df) * 100
+        gross_profit = float(wins["Net P&L"].sum())
+        gross_loss = abs(float(losses["Net P&L"].sum()))
+        profit_factor = gross_profit / gross_loss if gross_loss > 0 else (float("inf") if gross_profit > 0 else 0.0)
+        avg_trade = float(trade_df["Net P&L"].mean())
+    else:
+        win_rate = profit_factor = avg_trade = 0.0
+
+    drawdown = (equity["Equity"] / equity["Equity"].cummax() - 1) * 100
+    positive_years = int((yearly["Return %"] > 0).sum()) if not yearly.empty else 0
+    return {
+        "final_capital": final_equity,
+        "strategy_return": total_return,
+        "buy_hold_return": buy_hold_return,
+        "trades": len(trade_df),
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "max_drawdown": float(drawdown.min()),
+        "average_trade": avg_trade,
+        "positive_years": positive_years,
+        "total_years": len(yearly),
+        "yearly": yearly,
+        "equity": equity,
+        "drawdown": drawdown,
+        "trade_history": trade_df,
+    }
+
+def make_yearly(equity, starting_capital):
+    yearly_equity = equity["Equity"].resample("YE").last()
+    yearly_returns = yearly_equity.pct_change() * 100
+    if len(yearly_returns):
+        yearly_returns.iloc[0] = (yearly_equity.iloc[0] / starting_capital - 1) * 100
+    return pd.DataFrame({
+        "Year": yearly_returns.index.year,
+        "Return %": yearly_returns.values
+    }).dropna()
+
+def run_single_stock_backtest(df, strategy, starting_capital, risk, allocation, bps):
     if df.empty or len(df) < 2:
         return None
     buy_signal, exit_signal = get_signals(df, strategy)
@@ -125,7 +188,7 @@ def run_backtest(df, strategy, starting_capital, risk, allocation, bps):
     entry_date = None
     fee_rate = bps / 10000
     trades, equity_rows = [], []
-    trailing_strategy = strategy in ("CONSISTENCY", "HYBRID")
+    trailing = strategy == "HYBRID"
 
     for i in range(1, len(df)):
         date, row = df.index[i], df.iloc[i]
@@ -135,7 +198,7 @@ def run_backtest(df, strategy, starting_capital, risk, allocation, bps):
         closed_today = False
 
         if qty > 0:
-            if trailing_strategy and i > 1:
+            if trailing and i > 1:
                 prev_close = float(df["Close"].iloc[i - 1])
                 prev_atr = float(df["ATR"].iloc[i - 1])
                 highest_close = max(highest_close, prev_close)
@@ -144,34 +207,34 @@ def run_backtest(df, strategy, starting_capital, risk, allocation, bps):
             exit_price, reason = None, None
             if lo <= stop_price:
                 exit_price, reason = min(op, stop_price), "STOP / TRAILING STOP"
-            elif not trailing_strategy and hi >= target_price:
+            elif not trailing and hi >= target_price:
                 exit_price, reason = max(op, target_price), "TARGET"
             elif current_exit:
                 exit_price, reason = close, "SIGNAL EXIT"
 
             if exit_price is not None:
-                gross_value = qty * exit_price
-                exit_fee = gross_value * fee_rate
-                cash += gross_value - exit_fee
+                proceeds = qty * exit_price
+                exit_fee = proceeds * fee_rate
+                cash += proceeds - exit_fee
                 gross_pnl = (exit_price - entry_price) * qty
                 net_pnl = gross_pnl - entry_fee - exit_fee
                 trades.append({
+                    "Stock": "Individual",
                     "Entry Date": entry_date, "Exit Date": date,
                     "Entry Price": round(entry_price, 2), "Exit Price": round(exit_price, 2),
                     "Quantity": qty, "Gross P&L": round(gross_pnl, 2),
                     "Net P&L": round(net_pnl, 2),
                     "Return %": round(net_pnl / max(entry_price * qty, 1) * 100, 2),
-                    "Exit Reason": reason
+                    "Exit Reason": reason,
                 })
                 qty = 0
                 entry_price = entry_fee = stop_price = target_price = highest_close = 0.0
                 entry_date = None
                 closed_today = True
 
-        # Prevent same-day exit and re-entry.
         if qty == 0 and not closed_today and previous_buy and atr > 0:
             entry = op
-            stop_distance = (3 if trailing_strategy else 2) * atr
+            stop_distance = (3 if trailing else 2) * atr
             risk_amount = cash * risk / 100
             risk_qty = int(risk_amount / stop_distance) if stop_distance > 0 else 0
             allocation_amount = cash * allocation / 100
@@ -184,26 +247,27 @@ def run_backtest(df, strategy, starting_capital, risk, allocation, bps):
                     cash -= purchase_value + buy_fee
                     qty, entry_price, entry_fee, entry_date = new_qty, entry, buy_fee, date
                     stop_price = entry - stop_distance
-                    target_price = entry + 2 * stop_distance if not trailing_strategy else 0.0
+                    target_price = entry + 2 * stop_distance if not trailing else 0.0
                     highest_close = entry
 
-        market_value = qty * close
-        equity_rows.append({"Date": date, "Equity": cash + market_value - market_value * fee_rate})
+        equity_rows.append({"Date": date, "Equity": cash + qty * close})
 
     if qty > 0:
-        last_date, last_close = df.index[-1], float(df["Close"].iloc[-1])
-        gross_value = qty * last_close
-        exit_fee = gross_value * fee_rate
-        cash += gross_value - exit_fee
+        last_date = df.index[-1]
+        last_close = float(df["Close"].iloc[-1])
+        proceeds = qty * last_close
+        exit_fee = proceeds * fee_rate
+        cash += proceeds - exit_fee
         gross_pnl = (last_close - entry_price) * qty
         net_pnl = gross_pnl - entry_fee - exit_fee
         trades.append({
+            "Stock": "Individual",
             "Entry Date": entry_date, "Exit Date": last_date,
             "Entry Price": round(entry_price, 2), "Exit Price": round(last_close, 2),
             "Quantity": qty, "Gross P&L": round(gross_pnl, 2),
             "Net P&L": round(net_pnl, 2),
             "Return %": round(net_pnl / max(entry_price * qty, 1) * 100, 2),
-            "Exit Reason": "END OF DATA"
+            "Exit Reason": "END OF DATA",
         })
         if equity_rows:
             equity_rows[-1]["Equity"] = cash
@@ -213,161 +277,381 @@ def run_backtest(df, strategy, starting_capital, risk, allocation, bps):
         return None
     equity["Date"] = pd.to_datetime(equity["Date"])
     equity = equity.set_index("Date")
-    trade_df = pd.DataFrame(trades)
-    final_equity = float(cash)
-    strategy_return = (final_equity / starting_capital - 1) * 100
-    if not trade_df.empty:
-        wins = trade_df[trade_df["Net P&L"] > 0]
-        losses = trade_df[trade_df["Net P&L"] < 0]
-        win_rate = len(wins) / len(trade_df) * 100
-        gp, gl = wins["Net P&L"].sum(), abs(losses["Net P&L"].sum())
-        pf = gp / gl if gl > 0 else (float("inf") if gp > 0 else 0)
-        avg_trade = trade_df["Net P&L"].mean()
-    else:
-        win_rate = pf = avg_trade = 0
-    dd = (equity["Equity"] / equity["Equity"].cummax() - 1) * 100
-    yearly_equity = equity["Equity"].resample("YE").last()
-    yearly_returns = yearly_equity.pct_change() * 100
-    if len(yearly_returns):
-        yearly_returns.iloc[0] = (yearly_equity.iloc[0] / starting_capital - 1) * 100
-    yearly = pd.DataFrame({"Year": yearly_returns.index.year, "Return %": yearly_returns.values}).dropna()
+    yearly = make_yearly(equity, starting_capital)
     buy_hold = (float(df["Close"].iloc[-1]) / float(df["Close"].iloc[0]) - 1) * 100
+    result = summarize_backtest(equity, trades, starting_capital, buy_hold, yearly)
+    return result
+
+def run_combined_portfolio(data_map, strategy, starting_capital, risk, allocation, bps):
+    """Shared cash/equity portfolio: all four stocks compete for the same capital."""
+    if not data_map:
+        return None
+
+    prepared = {}
+    all_dates = set()
+    for stock, df in data_map.items():
+        if df.empty or len(df) < 2:
+            continue
+        buy, sell = get_signals(df, strategy)
+        prepared[stock] = {"df": df, "buy": buy, "sell": sell}
+        all_dates.update(df.index[1:])
+
+    dates = sorted(all_dates)
+    if not dates:
+        return None
+
+    cash = float(starting_capital)
+    positions = {}
+    trades = []
+    equity_rows = []
+    fee_rate = bps / 10000
+    max_positions = len(prepared)
+
+    for date in dates:
+        todays = {}
+        for stock, item in prepared.items():
+            df = item["df"]
+            if date in df.index:
+                idx = df.index.get_loc(date)
+                if isinstance(idx, slice) or not isinstance(idx, (int, np.integer)):
+                    continue
+                todays[stock] = (idx, df.iloc[idx])
+
+        # Process exits first; each decision uses only today's completed bar.
+        closed_today = set()
+        for stock in list(positions):
+            if stock not in todays:
+                continue
+            idx, row = todays[stock]
+            pos = positions[stock]
+            op, hi, lo, close = map(float, [row["Open"], row["High"], row["Low"], row["Close"]])
+            item = prepared[stock]
+            sell_today = bool(item["sell"].iloc[idx])
+            if pos["trailing"] and idx > 1:
+                prev_close = float(item["df"]["Close"].iloc[idx - 1])
+                prev_atr = float(item["df"]["ATR"].iloc[idx - 1])
+                pos["highest_close"] = max(pos["highest_close"], prev_close)
+                pos["stop"] = max(pos["stop"], pos["highest_close"] - 3 * prev_atr)
+
+            exit_price, reason = None, None
+            if lo <= pos["stop"]:
+                exit_price, reason = min(op, pos["stop"]), "STOP / TRAILING STOP"
+            elif not pos["trailing"] and hi >= pos["target"]:
+                exit_price, reason = max(op, pos["target"]), "TARGET"
+            elif sell_today:
+                exit_price, reason = close, "SIGNAL EXIT"
+
+            if exit_price is not None:
+                proceeds = pos["qty"] * exit_price
+                exit_fee = proceeds * fee_rate
+                cash += proceeds - exit_fee
+                gross_pnl = (exit_price - pos["entry_price"]) * pos["qty"]
+                net_pnl = gross_pnl - pos["entry_fee"] - exit_fee
+                trades.append({
+                    "Stock": stock, "Entry Date": pos["entry_date"], "Exit Date": date,
+                    "Entry Price": round(pos["entry_price"], 2), "Exit Price": round(exit_price, 2),
+                    "Quantity": pos["qty"], "Gross P&L": round(gross_pnl, 2),
+                    "Net P&L": round(net_pnl, 2),
+                    "Return %": round(net_pnl / max(pos["entry_price"] * pos["qty"], 1) * 100, 2),
+                    "Exit Reason": reason,
+                })
+                del positions[stock]
+                closed_today.add(stock)
+
+        # Entries use the previous completed session's signal and today's open.
+        for stock in prepared:
+            if stock in positions or stock in closed_today or stock not in todays:
+                continue
+            idx, row = todays[stock]
+            if idx < 1:
+                continue
+            item = prepared[stock]
+            if not bool(item["buy"].iloc[idx - 1]):
+                continue
+            op = float(row["Open"])
+            atr = float(row["ATR"])
+            if op <= 0 or atr <= 0 or cash <= 0 or len(positions) >= max_positions:
+                continue
+
+            trailing = strategy == "HYBRID"
+            stop_distance = (3 if trailing else 2) * atr
+            portfolio_equity = cash
+            for held_stock, held_pos in positions.items():
+                if held_stock in todays:
+                    held_close = float(todays[held_stock][1]["Close"])
+                else:
+                    held_close = float(prepared[held_stock]["df"]["Close"].iloc[-1])
+                portfolio_equity += held_pos["qty"] * held_close
+
+            risk_amount = portfolio_equity * risk / 100
+            risk_qty = int(risk_amount / stop_distance) if stop_distance > 0 else 0
+            allocation_amount = portfolio_equity * allocation / 100
+            allocation_qty = int(allocation_amount / (op * (1 + fee_rate)))
+            qty = min(risk_qty, allocation_qty)
+            purchase_value = qty * op
+            buy_fee = purchase_value * fee_rate
+            if qty > 0 and purchase_value + buy_fee <= cash:
+                cash -= purchase_value + buy_fee
+                positions[stock] = {
+                    "qty": qty, "entry_price": op, "entry_fee": buy_fee,
+                    "entry_date": date, "stop": op - stop_distance,
+                    "target": op + 2 * stop_distance if not trailing else 0.0,
+                    "highest_close": op, "trailing": trailing,
+                }
+
+        # Mark open holdings to market using today's close where available.
+        market_value = 0.0
+        for stock, pos in positions.items():
+            if stock in todays:
+                mark = float(todays[stock][1]["Close"])
+            else:
+                mark = float(prepared[stock]["df"]["Close"].loc[:date].iloc[-1])
+            market_value += pos["qty"] * mark
+        equity_rows.append({"Date": date, "Equity": cash + market_value})
+
+    # Liquidate any remaining holdings at the last available close for each stock.
+    for stock in list(positions):
+        pos = positions[stock]
+        df = prepared[stock]["df"]
+        last_date = df.index[-1]
+        last_close = float(df["Close"].iloc[-1])
+        proceeds = pos["qty"] * last_close
+        exit_fee = proceeds * fee_rate
+        cash += proceeds - exit_fee
+        gross_pnl = (last_close - pos["entry_price"]) * pos["qty"]
+        net_pnl = gross_pnl - pos["entry_fee"] - exit_fee
+        trades.append({
+            "Stock": stock, "Entry Date": pos["entry_date"], "Exit Date": last_date,
+            "Entry Price": round(pos["entry_price"], 2), "Exit Price": round(last_close, 2),
+            "Quantity": pos["qty"], "Gross P&L": round(gross_pnl, 2),
+            "Net P&L": round(net_pnl, 2),
+            "Return %": round(net_pnl / max(pos["entry_price"] * pos["qty"], 1) * 100, 2),
+            "Exit Reason": "END OF DATA",
+        })
+    if equity_rows:
+        equity_rows[-1]["Equity"] = cash
+
+    equity = pd.DataFrame(equity_rows)
+    if equity.empty:
+        return None
+    equity["Date"] = pd.to_datetime(equity["Date"])
+    equity = equity.drop_duplicates("Date").set_index("Date").sort_index()
+    yearly = make_yearly(equity, starting_capital)
+
+    # Equal-weight buy-and-hold reference, not a tradable matched strategy benchmark.
+    bh_returns = []
+    for stock, item in prepared.items():
+        df = item["df"]
+        bh_returns.append(float(df["Close"].iloc[-1]) / float(df["Close"].iloc[0]) - 1)
+    buy_hold = float(np.mean(bh_returns) * 100) if bh_returns else 0.0
+    return summarize_backtest(equity, trades, starting_capital, buy_hold, yearly)
+
+def result_row(stock, strategy, result):
     return {
-        "final_capital": final_equity, "strategy_return": strategy_return,
-        "buy_hold_return": buy_hold, "trades": len(trade_df), "win_rate": win_rate,
-        "profit_factor": pf, "max_drawdown": float(dd.min()), "average_trade": avg_trade,
-        "positive_years": int((yearly["Return %"] > 0).sum()), "total_years": len(yearly),
-        "yearly": yearly, "equity": equity, "drawdown": dd, "trade_history": trade_df
+        "Stock": stock,
+        "Strategy": strategy,
+        "Return %": round(result["strategy_return"], 2),
+        "Buy & Hold Reference %": round(result["buy_hold_return"], 2),
+        "Trades": result["trades"],
+        "Win Rate %": round(result["win_rate"], 2),
+        "Profit Factor": round(result["profit_factor"], 2) if np.isfinite(result["profit_factor"]) else "∞",
+        "Max Drawdown %": round(result["max_drawdown"], 2),
+        "Positive Years": f'{result["positive_years"]}/{result["total_years"]}',
     }
 
 if run_button:
-    st.session_state["kj115_results"] = {}
-    st.session_state["kj115_errors"] = {}
-    st.session_state["kj115_period"] = period_name
-    progress, status = st.progress(0), st.empty()
-    results, errors = {}, {}
+    st.session_state["kj116_results"] = {}
+    st.session_state["kj116_errors"] = {}
+    st.session_state["kj116_portfolios"] = {}
+    st.session_state["kj116_period"] = period_name
+    progress = st.progress(0)
+    status = st.empty()
+    downloaded, errors = {}, {}
     for number, (stock, symbol) in enumerate(STOCKS.items(), start=1):
-        status.write(f"Downloading and testing {stock}...")
+        status.write(f"Downloading historical data for {stock}...")
         try:
             data = download_stock_data(symbol, PERIODS[period_name])
             if data.empty:
                 errors[stock] = "Insufficient or unavailable historical data"
             else:
-                results[stock] = {
-                    "data": data,
-                    "strategies": {
-                        s: run_backtest(data, s, capital, risk_pct, allocation_pct, cost_bps)
-                        for s in STRATEGIES
-                    }
-                }
+                downloaded[stock] = data
         except Exception as exc:
             errors[stock] = str(exc)
         progress.progress(number / len(STOCKS))
-    st.session_state["kj115_results"] = results
-    st.session_state["kj115_errors"] = errors
+
+    stock_results = {}
+    for stock, data in downloaded.items():
+        stock_results[stock] = {
+            strategy: run_single_stock_backtest(
+                data, strategy, capital, risk_pct, allocation_pct, cost_bps
+            )
+            for strategy in STRATEGIES
+        }
+
+    portfolio_results = {
+        strategy: run_combined_portfolio(
+            downloaded, strategy, capital, risk_pct, allocation_pct, cost_bps
+        )
+        for strategy in STRATEGIES
+    }
+    st.session_state["kj116_results"] = stock_results
+    st.session_state["kj116_portfolios"] = portfolio_results
+    st.session_state["kj116_errors"] = errors
     status.success("Historical backtesting completed.")
 
-results = st.session_state.get("kj115_results", {})
-errors = st.session_state.get("kj115_errors", {})
+results = st.session_state.get("kj116_results", {})
+portfolios = st.session_state.get("kj116_portfolios", {})
+errors = st.session_state.get("kj116_errors", {})
+
 if not results:
-    st.info("Set the historical period and settings, then tap RUN 7-STOCK BACKTEST.")
+    st.info("Choose a historical period and settings, then tap RUN 4-STOCK BACKTEST.")
 else:
     st.divider()
-    st.header("📊 Multi-Stock Performance Dashboard")
+    st.header("📊 Individual Stock Results")
     rows = []
-    for stock, item in results.items():
+    for stock, strategy_results in results.items():
         for strategy in STRATEGIES:
-            r = item["strategies"].get(strategy)
-            if r is None:
-                continue
-            rows.append({
-                "Stock": stock, "Strategy": strategy,
-                "Return %": round(r["strategy_return"], 2),
-                "Buy & Hold %": round(r["buy_hold_return"], 2),
-                "Trades": r["trades"], "Win Rate %": round(r["win_rate"], 2),
-                "Profit Factor": round(r["profit_factor"], 2) if np.isfinite(r["profit_factor"]) else "∞",
-                "Max Drawdown %": round(r["max_drawdown"], 2),
-                "Positive Years": f'{r["positive_years"]}/{r["total_years"]}'
-            })
+            result = strategy_results.get(strategy)
+            if result is not None:
+                rows.append(result_row(stock, strategy, result))
     summary = pd.DataFrame(rows)
     st.dataframe(summary, use_container_width=True, hide_index=True)
-    summary_csv = summary.to_csv(index=False).encode("utf-8-sig")
-    st.download_button("📥 Download Summary CSV", summary_csv, "kj_trader_11_5_summary.csv", "text/csv")
+    st.download_button(
+        "📥 Download Individual Summary CSV",
+        summary.to_csv(index=False).encode("utf-8-sig"),
+        "kj_trader_11_6_individual_summary.csv",
+        "text/csv",
+    )
 
-    st.subheader("📈 Strategy Average Returns")
-    avg = summary.groupby("Strategy")["Return %"].mean().reindex(STRATEGIES)
-    cols = st.columns(4)
-    for col, strategy in zip(cols, STRATEGIES):
-        col.metric(f"{strategy} Average", f"{avg.get(strategy, 0):.2f}%")
-    fig = go.Figure(go.Bar(x=avg.index, y=avg.values, text=[f"{v:.2f}%" for v in avg.values], textposition="outside"))
-    fig.update_layout(title="Average Return Comparison", yaxis_title="Return (%)", height=400)
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.subheader("✅ Positive Return Stocks")
-    for strategy in STRATEGIES:
-        subset = summary[summary["Strategy"] == strategy]
-        positive = int((subset["Return %"] > 0).sum())
-        st.write(f"**{strategy}:** {positive} / {len(subset)} stocks positive")
+    st.subheader("📈 Average Individual Stock Returns")
+    averages = summary.groupby("Strategy")["Return %"].mean().reindex(STRATEGIES)
+    metric_cols = st.columns(3)
+    for col, strategy in zip(metric_cols, STRATEGIES):
+        col.metric(f"{strategy} Average", f"{averages.get(strategy, 0):.2f}%")
+    avg_fig = go.Figure(go.Bar(
+        x=averages.index, y=averages.values,
+        text=[f"{value:.2f}%" for value in averages.values],
+        textposition="outside"
+    ))
+    avg_fig.update_layout(title="Average Return Across Individual Stock Tests", yaxis_title="Return (%)", height=380)
+    st.plotly_chart(avg_fig, use_container_width=True)
 
     st.divider()
-    st.header("📅 Year-wise Consistency Analysis")
+    st.header("🧺 Combined Portfolio — Shared Capital")
+    st.caption("This section uses one shared virtual capital pool across all available stocks; it is not the sum of four separate full-capital tests.")
+    portfolio_rows = []
+    for strategy in STRATEGIES:
+        result = portfolios.get(strategy)
+        if result is not None:
+            portfolio_rows.append({
+                "Portfolio": "All 4 stocks",
+                "Strategy": strategy,
+                "Final Capital ₹": round(result["final_capital"], 2),
+                "Return %": round(result["strategy_return"], 2),
+                "Trades": result["trades"],
+                "Win Rate %": round(result["win_rate"], 2),
+                "Profit Factor": round(result["profit_factor"], 2) if np.isfinite(result["profit_factor"]) else "∞",
+                "Max Drawdown %": round(result["max_drawdown"], 2),
+                "Positive Years": f'{result["positive_years"]}/{result["total_years"]}',
+                "Equal-weight B&H Ref %": round(result["buy_hold_return"], 2),
+            })
+    portfolio_summary = pd.DataFrame(portfolio_rows)
+    st.dataframe(portfolio_summary, use_container_width=True, hide_index=True)
+    st.download_button(
+        "📥 Download Combined Portfolio CSV",
+        portfolio_summary.to_csv(index=False).encode("utf-8-sig"),
+        "kj_trader_11_6_combined_portfolio.csv",
+        "text/csv",
+    )
+
+    st.subheader("📉 Combined Portfolio Equity Curves")
+    equity_fig = go.Figure()
+    for strategy in STRATEGIES:
+        result = portfolios.get(strategy)
+        if result is not None:
+            equity_fig.add_trace(go.Scatter(
+                x=result["equity"].index,
+                y=result["equity"]["Equity"],
+                mode="lines",
+                name=strategy,
+            ))
+    equity_fig.add_hline(y=capital, line_dash="dash", annotation_text="Starting capital")
+    equity_fig.update_layout(yaxis_title="Portfolio Equity (₹)", height=430)
+    st.plotly_chart(equity_fig, use_container_width=True)
+
+    st.divider()
+    st.header("📅 Year-wise Consistency")
     yearly_rows = []
-    for stock, item in results.items():
-        for strategy in STRATEGIES:
-            r = item["strategies"].get(strategy)
-            if r is not None and not r["yearly"].empty:
-                for _, yr in r["yearly"].iterrows():
-                    yearly_rows.append({"Stock": stock, "Strategy": strategy, "Year": int(yr["Year"]), "Return %": round(float(yr["Return %"]), 2)})
+    for strategy in STRATEGIES:
+        result = portfolios.get(strategy)
+        if result is not None and not result["yearly"].empty:
+            for _, row in result["yearly"].iterrows():
+                yearly_rows.append({
+                    "Strategy": strategy,
+                    "Year": int(row["Year"]),
+                    "Portfolio Return %": round(float(row["Return %"]), 2),
+                })
     yearly_all = pd.DataFrame(yearly_rows)
     if not yearly_all.empty:
-        selected_year_strategy = st.selectbox("Select Strategy for Year-wise Analysis", STRATEGIES, index=3, key="kj115_year_strategy")
+        selected_year_strategy = st.selectbox(
+            "Select strategy for combined yearly results", STRATEGIES, key="kj116_year_strategy"
+        )
         yearly_view = yearly_all[yearly_all["Strategy"] == selected_year_strategy]
         st.dataframe(yearly_view, use_container_width=True, hide_index=True)
-        yearly_avg = yearly_view.groupby("Year")["Return %"].mean().reset_index()
-        fig_year = go.Figure(go.Bar(x=yearly_avg["Year"].astype(str), y=yearly_avg["Return %"], text=[f"{v:.2f}%" for v in yearly_avg["Return %"]], textposition="outside"))
-        fig_year.update_layout(title=f"{selected_year_strategy} Average Yearly Returns", yaxis_title="Return (%)", height=400)
-        st.plotly_chart(fig_year, use_container_width=True)
+        yearly_fig = go.Figure(go.Bar(
+            x=yearly_view["Year"].astype(str),
+            y=yearly_view["Portfolio Return %"],
+            text=[f"{value:.2f}%" for value in yearly_view["Portfolio Return %"]],
+            textposition="outside",
+        ))
+        yearly_fig.update_layout(title=f"{selected_year_strategy} — Combined Portfolio Yearly Returns", yaxis_title="Return (%)", height=380)
+        st.plotly_chart(yearly_fig, use_container_width=True)
 
     st.divider()
-    st.header("🔍 Individual Stock Analysis")
-    selected_stock = st.selectbox("Select Stock", list(results), key="kj115_stock")
-    selected_strategy = st.selectbox("Select Strategy", STRATEGIES, index=3, key="kj115_strategy")
-    r = results[selected_stock]["strategies"].get(selected_strategy)
-    if r is not None:
-        st.subheader(f"{selected_stock} - {selected_strategy}")
-        metric_cols = st.columns(4)
-        metric_cols[0].metric("Strategy Return", f'{r["strategy_return"]:.2f}%')
-        metric_cols[1].metric("Buy & Hold Return", f'{r["buy_hold_return"]:.2f}%')
-        metric_cols[2].metric("Profit Factor", f'{r["profit_factor"]:.2f}' if np.isfinite(r["profit_factor"]) else "∞")
-        metric_cols[3].metric("Maximum Drawdown", f'{r["max_drawdown"]:.2f}%')
-        metric_cols2 = st.columns(4)
-        metric_cols2[0].metric("Total Trades", r["trades"])
-        metric_cols2[1].metric("Win Rate", f'{r["win_rate"]:.2f}%')
-        metric_cols2[2].metric("Positive Years", f'{r["positive_years"]}/{r["total_years"]}')
-        metric_cols2[3].metric("Average Trade P&L", f'₹{r["average_trade"]:,.2f}')
-        st.subheader("📈 Equity Curve")
-        equity_fig = go.Figure(go.Scatter(x=r["equity"].index, y=r["equity"]["Equity"], mode="lines", name="Strategy Equity"))
-        equity_fig.add_hline(y=capital, line_dash="dash", annotation_text="Starting Capital")
-        equity_fig.update_layout(yaxis_title="Capital (₹)", height=400)
-        st.plotly_chart(equity_fig, use_container_width=True)
-        st.subheader("📉 Drawdown")
-        dd_fig = go.Figure(go.Scatter(x=r["drawdown"].index, y=r["drawdown"].values, mode="lines", fill="tozeroy", name="Drawdown"))
-        dd_fig.update_layout(yaxis_title="Drawdown (%)", height=300)
-        st.plotly_chart(dd_fig, use_container_width=True)
-        st.subheader("📋 Trade History")
-        history = r["trade_history"]
+    st.header("🔍 Individual Stock Deep Dive")
+    selected_stock = st.selectbox("Select stock", list(results), key="kj116_stock")
+    selected_strategy = st.selectbox("Select strategy", STRATEGIES, key="kj116_strategy")
+    result = results[selected_stock].get(selected_strategy)
+    if result is not None:
+        cols = st.columns(4)
+        cols[0].metric("Strategy Return", f'{result["strategy_return"]:.2f}%')
+        cols[1].metric("Profit Factor", f'{result["profit_factor"]:.2f}' if np.isfinite(result["profit_factor"]) else "∞")
+        cols[2].metric("Max Drawdown", f'{result["max_drawdown"]:.2f}%')
+        cols[3].metric("Win Rate", f'{result["win_rate"]:.2f}%')
+        st.write(
+            f'Trades: **{result["trades"]}** | Positive years: '
+            f'**{result["positive_years"]}/{result["total_years"]}** | '
+            f'Average trade P&L: **₹{result["average_trade"]:,.2f}**'
+        )
+        curve = go.Figure(go.Scatter(
+            x=result["equity"].index, y=result["equity"]["Equity"],
+            mode="lines", name="Individual test equity"
+        ))
+        curve.add_hline(y=capital, line_dash="dash", annotation_text="Starting capital")
+        curve.update_layout(title=f"{selected_stock} — {selected_strategy} equity", yaxis_title="Equity (₹)", height=350)
+        st.plotly_chart(curve, use_container_width=True)
+        history = result["trade_history"]
+        st.subheader("Trade History")
         if not history.empty:
             st.dataframe(history, use_container_width=True, hide_index=True)
-            trade_csv = history.to_csv(index=False).encode("utf-8-sig")
-            st.download_button("📥 Download Trade History CSV", trade_csv, f"{selected_stock}_{selected_strategy}_trades.csv", "text/csv")
+            st.download_button(
+                "📥 Download Selected Trade History CSV",
+                history.to_csv(index=False).encode("utf-8-sig"),
+                f"{selected_stock}_{selected_strategy}_trades_11_6.csv",
+                "text/csv",
+            )
         else:
             st.info("No completed trades for this stock and strategy.")
 
 if errors:
     st.divider()
-    st.subheader("⚠️ Stocks with Data / Backtest Errors")
+    st.subheader("⚠️ Data / Backtest Warnings")
     for stock, message in errors.items():
         st.warning(f"{stock}: {message}")
 
 st.divider()
-st.caption("KJ AI Trader 11.5 | Historical paper-backtesting only. Backtested results do not predict future performance.")
+st.caption(
+    "KJ AI Trader 11.6 | Historical educational backtesting only. "
+    "Backtest results do not predict future performance. "
+    "The combined portfolio simulation uses shared capital and simplified daily-bar assumptions."
+)
