@@ -933,10 +933,15 @@ if "bt9" in st.session_state:
 
     a, b, c = st.columns(3)
 
-    a.metric(
-        "Final Capital",
-        f'₹{bt["final_equity"]:,.2f}'
-    )
+    a.metric("Final Capital", f'₹{bt["final_equity"]:,.2f}')
+    b.metric("Completed Trades", bt["trades"])
+    c.metric("Win Rate", f'{bt["win_rate"]:.2f}%')
 
-    b.metric(
-        
+    a, b, c = st.columns(3)
+
+    pf = bt["profit_factor"]
+    a.metric("Profit Factor", "Infinity" if np.isinf(pf) else f"{pf:.2f}")
+    b.metric("Maximum Drawdown", f'{bt["max_drawdown"]:.2f}%')
+    c.metric("Average Trade", f'{bt["avg_trade"]:.2f}%')
+
+    st.metric("Open Position", "YES" if bt["open_trade"] else "NO")
