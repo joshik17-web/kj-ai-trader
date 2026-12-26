@@ -954,6 +954,7 @@ if "kj11_results" in st.session_state:
                     hovermode="x unified"
                 )
 
-                st.plotly_chart(
+                                st.plotly_chart(
                     fig,
-  
+                    use_container_width=True
+                )
