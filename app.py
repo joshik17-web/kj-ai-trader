@@ -662,7 +662,7 @@ if "kj11_results" in st.session_state:
 
     # Always show all five stocks
 
-        selected = st.selectbox(
+            selected = st.selectbox(
         "Select Stock",
         list(STOCKS.keys()),
         key="individual_stock_v11"
@@ -671,7 +671,6 @@ if "kj11_results" in st.session_state:
     st.write("Selected Stock:", selected)
 
     if result_period == period:
-
         if selected in results:
 
             item = results[selected]
