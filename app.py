@@ -589,15 +589,24 @@ if "kj10_results" in st.session_state:
         st.subheader("Trade History")
 
         history = r["trade_history"]
+if not history.empty:
 
-        if not history.empty:
+    st.dataframe(
+        history,
+        use_container_width=True,
+        hide_index=True
+    )
 
-            st.dataframe(
-                history,
-                use_container_width=True,
-                hide_index=True
-            )
+    csv = history.to_csv(index=False).encode("utf-8-sig")
 
-        else:
-            st.info("No completed trades in this period.")
+    st.download_button(
+        label="📥 Download Trade History CSV",
+        data=csv,
+        file_name="trade_history.csv",
+        mime="text/csv"
+    )
 
+else:
+    st.info("No completed trades in this period.")
+
+        
