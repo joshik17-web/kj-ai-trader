@@ -4,9 +4,9 @@ import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="KJ AI Trader 11.6", page_icon="📈", layout="wide")
-st.title("📈 KJ AI Trader 11.6")
-st.caption("Focused 4-Stock Historical Research | OLD vs NEW vs HYBRID | Individual + Shared-Capital Portfolio Backtest")
+st.set_page_config(page_title="KJ AI Trader 11.7", page_icon="📈", layout="wide")
+st.title("📈 KJ AI Trader 11.7")
+st.caption("Automated 4-Stock Historical Research | Stock Consistency + Year-wise Analysis + Consolidated CSV")
 
 # Focused research universe selected from the user's prior historical results.
 STOCKS = {
@@ -24,8 +24,8 @@ capital = st.sidebar.number_input("Combined Starting Capital (₹)", 10000, 1000
 risk_pct = st.sidebar.slider("Risk Per Trade (%)", 0.25, 3.0, 1.0, 0.25)
 allocation_pct = st.sidebar.slider("Maximum Allocation Per Stock (%)", 5, 50, 20, 5)
 cost_bps = st.sidebar.number_input("Transaction Cost Per Side (BPS)", 0, 100, 10, 1)
-run_button = st.sidebar.button("🚀 RUN 4-STOCK BACKTEST", type="primary", use_container_width=True)
-st.sidebar.caption("Historical simulation only. No live prices, orders, or brokerage connection.")
+run_button = st.sidebar.button("🚀 RUN COMPLETE 4-STOCK RESEARCH", type="primary", use_container_width=True)
+st.sidebar.caption("Historical research only. No live orders or brokerage connection. Current-year results may be partial.")
 
 def calculate_indicators(df):
     df = df.copy()
@@ -377,10 +377,13 @@ def run_combined_portfolio(data_map, strategy, starting_capital, risk, allocatio
             stop_distance = (3 if trailing else 2) * atr
             portfolio_equity = cash
             for held_stock, held_pos in positions.items():
+                held_df = prepared[held_stock]["df"]
                 if held_stock in todays:
-                    held_close = float(todays[held_stock][1]["Close"])
+                    held_idx = todays[held_stock][0]
+                    held_close = float(held_df["Close"].iloc[max(0, held_idx - 1)])
                 else:
-                    held_close = float(prepared[held_stock]["df"]["Close"].iloc[-1])
+                    available = held_df.loc[:date, "Close"]
+                    held_close = float(available.iloc[-1]) if not available.empty else float(held_df["Close"].iloc[0])
                 portfolio_equity += held_pos["qty"] * held_close
 
             risk_amount = portfolio_equity * risk / 100
@@ -460,10 +463,10 @@ def result_row(stock, strategy, result):
     }
 
 if run_button:
-    st.session_state["kj116_results"] = {}
-    st.session_state["kj116_errors"] = {}
-    st.session_state["kj116_portfolios"] = {}
-    st.session_state["kj116_period"] = period_name
+    st.session_state["kj117_results"] = {}
+    st.session_state["kj117_errors"] = {}
+    st.session_state["kj117_portfolios"] = {}
+    st.session_state["kj117_period"] = period_name
     progress = st.progress(0)
     status = st.empty()
     downloaded, errors = {}, {}
@@ -494,17 +497,17 @@ if run_button:
         )
         for strategy in STRATEGIES
     }
-    st.session_state["kj116_results"] = stock_results
-    st.session_state["kj116_portfolios"] = portfolio_results
-    st.session_state["kj116_errors"] = errors
+    st.session_state["kj117_results"] = stock_results
+    st.session_state["kj117_portfolios"] = portfolio_results
+    st.session_state["kj117_errors"] = errors
     status.success("Historical backtesting completed.")
 
-results = st.session_state.get("kj116_results", {})
-portfolios = st.session_state.get("kj116_portfolios", {})
-errors = st.session_state.get("kj116_errors", {})
+results = st.session_state.get("kj117_results", {})
+portfolios = st.session_state.get("kj117_portfolios", {})
+errors = st.session_state.get("kj117_errors", {})
 
 if not results:
-    st.info("Choose a historical period and settings, then tap RUN 4-STOCK BACKTEST.")
+    st.info("Choose a historical period and settings, then tap RUN COMPLETE 4-STOCK RESEARCH.")
 else:
     st.divider()
     st.header("📊 Individual Stock Results")
@@ -519,9 +522,63 @@ else:
     st.download_button(
         "📥 Download Individual Summary CSV",
         summary.to_csv(index=False).encode("utf-8-sig"),
-        "kj_trader_11_6_individual_summary.csv",
+        "kj_trader_11_7_individual_summary.csv",
         "text/csv",
     )
+
+    # Automatic stock-level consistency view: no single strategy is declared the winner.
+    st.subheader("🏅 Stock Consistency Overview — All Stocks Automatically")
+    consistency_rows = []
+    stock_year_rows = []
+    for stock, strategy_results in results.items():
+        stock_positive, stock_total = 0, 0
+        stock_pfs, stock_dds, stock_returns = [], [], []
+        for strategy in STRATEGIES:
+            r = strategy_results.get(strategy)
+            if r is None:
+                continue
+            stock_positive += int(r["positive_years"])
+            stock_total += int(r["total_years"])
+            if np.isfinite(r["profit_factor"]):
+                stock_pfs.append(float(r["profit_factor"]))
+            stock_dds.append(float(r["max_drawdown"]))
+            stock_returns.append(float(r["strategy_return"]))
+            if not r["yearly"].empty:
+                for _, yr in r["yearly"].iterrows():
+                    stock_year_rows.append({
+                        "Stock": stock, "Strategy": strategy,
+                        "Year": int(yr["Year"]),
+                        "Yearly Return %": round(float(yr["Return %"]), 2),
+                    })
+        consistency_rows.append({
+            "Stock": stock,
+            "Positive Years Across Strategies": f"{stock_positive}/{stock_total}",
+            "Positive-Year Rate %": round(stock_positive / stock_total * 100, 1) if stock_total else 0,
+            "Average Strategy Return %": round(float(np.mean(stock_returns)), 2) if stock_returns else 0,
+            "Average Profit Factor": round(float(np.mean(stock_pfs)), 2) if stock_pfs else 0,
+            "Average Max Drawdown %": round(float(np.mean(stock_dds)), 2) if stock_dds else 0,
+            "Worst Max Drawdown %": round(float(min(stock_dds)), 2) if stock_dds else 0,
+        })
+    consistency_df = pd.DataFrame(consistency_rows)
+    if not consistency_df.empty:
+        consistency_df = consistency_df.sort_values(
+            ["Positive-Year Rate %", "Worst Max Drawdown %", "Average Profit Factor"],
+            ascending=[False, False, False]
+        ).reset_index(drop=True)
+        consistency_df.insert(0, "Research Order", range(1, len(consistency_df) + 1))
+        st.dataframe(consistency_df, use_container_width=True, hide_index=True)
+        st.caption("Research order is a descriptive sorting aid, not a prediction or investment recommendation. Positive-year rate pools the three tested strategies, so compare the detailed rows too.")
+
+    st.subheader("📅 All Stocks — Year-by-Year Results")
+    stock_year_df = pd.DataFrame(stock_year_rows)
+    if not stock_year_df.empty:
+        st.dataframe(stock_year_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "📥 Download All Stock-Year Results CSV",
+            stock_year_df.to_csv(index=False).encode("utf-8-sig"),
+            "kj_trader_11_7_all_stock_year_results.csv",
+            "text/csv",
+        )
 
     st.subheader("📈 Average Individual Stock Returns")
     averages = summary.groupby("Strategy")["Return %"].mean().reindex(STRATEGIES)
@@ -557,10 +614,34 @@ else:
             })
     portfolio_summary = pd.DataFrame(portfolio_rows)
     st.dataframe(portfolio_summary, use_container_width=True, hide_index=True)
+
+    # One file for sharing the entire run: stock-strategy metrics, stock-year returns, and portfolio metrics.
+    consolidated_parts = []
+    if not summary.empty:
+        part = summary.copy()
+        part.insert(0, "Record Type", "INDIVIDUAL_STOCK_STRATEGY")
+        consolidated_parts.append(part)
+    if not stock_year_df.empty:
+        part = stock_year_df.copy()
+        part.insert(0, "Record Type", "INDIVIDUAL_STOCK_YEAR")
+        consolidated_parts.append(part)
+    if not portfolio_summary.empty:
+        part = portfolio_summary.copy()
+        part.insert(0, "Record Type", "COMBINED_PORTFOLIO")
+        consolidated_parts.append(part)
+    if consolidated_parts:
+        consolidated_report = pd.concat(consolidated_parts, ignore_index=True, sort=False)
+        st.download_button(
+            "📦 DOWNLOAD COMPLETE RESEARCH REPORT (ONE CSV)",
+            consolidated_report.to_csv(index=False).encode("utf-8-sig"),
+            "kj_ai_trader_11_7_complete_research_report.csv",
+            "text/csv",
+            type="primary",
+        )
     st.download_button(
         "📥 Download Combined Portfolio CSV",
         portfolio_summary.to_csv(index=False).encode("utf-8-sig"),
-        "kj_trader_11_6_combined_portfolio.csv",
+        "kj_trader_11_7_combined_portfolio.csv",
         "text/csv",
     )
 
@@ -594,7 +675,7 @@ else:
     yearly_all = pd.DataFrame(yearly_rows)
     if not yearly_all.empty:
         selected_year_strategy = st.selectbox(
-            "Select strategy for combined yearly results", STRATEGIES, key="kj116_year_strategy"
+            "Select strategy for combined yearly results", STRATEGIES, key="kj117_year_strategy"
         )
         yearly_view = yearly_all[yearly_all["Strategy"] == selected_year_strategy]
         st.dataframe(yearly_view, use_container_width=True, hide_index=True)
@@ -609,8 +690,8 @@ else:
 
     st.divider()
     st.header("🔍 Individual Stock Deep Dive")
-    selected_stock = st.selectbox("Select stock", list(results), key="kj116_stock")
-    selected_strategy = st.selectbox("Select strategy", STRATEGIES, key="kj116_strategy")
+    selected_stock = st.selectbox("Select stock", list(results), key="kj117_stock")
+    selected_strategy = st.selectbox("Select strategy", STRATEGIES, key="kj117_strategy")
     result = results[selected_stock].get(selected_strategy)
     if result is not None:
         cols = st.columns(4)
@@ -637,7 +718,7 @@ else:
             st.download_button(
                 "📥 Download Selected Trade History CSV",
                 history.to_csv(index=False).encode("utf-8-sig"),
-                f"{selected_stock}_{selected_strategy}_trades_11_6.csv",
+                f"{selected_stock}_{selected_strategy}_trades_11_7.csv",
                 "text/csv",
             )
         else:
@@ -651,7 +732,7 @@ if errors:
 
 st.divider()
 st.caption(
-    "KJ AI Trader 11.6 | Historical educational backtesting only. "
+    "KJ AI Trader 11.7 | Historical educational backtesting only. "
     "Backtest results do not predict future performance. "
-    "The combined portfolio simulation uses shared capital and simplified daily-bar assumptions."
+    "The combined portfolio simulation uses shared capital, previous-close sizing, fixed stock processing order, and simplified daily-bar assumptions. Current-year results may be partial."
 )
