@@ -6,8 +6,8 @@ import plotly.graph_objects as go
 import io
 import zipfile
 
-st.set_page_config(page_title="KJ AI Trader 11.17", page_icon="📈", layout="wide")
-st.title("📈 KJ AI Trader 11.17")
+st.set_page_config(page_title="KJ AI Trader 11.18", page_icon="📈", layout="wide")
+st.title("📈 KJ AI Trader 11.18")
 st.caption("Exit Optimization Research | Trade Diagnostics | Historical Virtual Simulation Only")
 
 STOCKS = {
@@ -132,7 +132,7 @@ def yearly_table(equity, starting_capital):
     return pd.DataFrame({"Year": annual.index.year.astype(int), "Return %": returns.values})
 
 
-def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pct, bps):
+def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pct, bps, stop_atr_multiplier=2.0):
     entry_strategy, exit_mode = TESTS[test_name]
     usable = {k:v for k,v in data_map.items() if v is not None and not v.empty}
     if not usable:
@@ -219,7 +219,7 @@ def run_portfolio(data_map, test_name, starting_capital, risk_pct, allocation_pc
                     marked_equity += pos["qty"] * float(hdf.loc[date,"Close"])
             risk_cash = max(0.0, marked_equity*risk_pct/100)
             allocation_cash = max(0.0, marked_equity*allocation_pct/100)
-            stop_distance = (3 if trailing_mode else 2)*prev_atr
+            stop_distance = (3 if trailing_mode else stop_atr_multiplier)*prev_atr
             qty = min(int(risk_cash/stop_distance),
                       int(allocation_cash/(op*(1+fee_rate))),
                       int(cash/(op*(1+fee_rate))))
@@ -386,29 +386,87 @@ def result_row(test,result,cost):
         "Quality Score":quality_score(result)}
 
 
+def losing_streak_reports(trades):
+    """Return global streak sequence and stock/year loss diagnostics for NEW EMA50."""
+    if trades is None or trades.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+    t=trades.copy()
+    t["Exit Date"]=pd.to_datetime(t["Exit Date"],errors="coerce")
+    t["Net P&L"]=pd.to_numeric(t["Net P&L"],errors="coerce").fillna(0)
+    t=t.sort_values(["Exit Date","Entry Date","Stock"]).reset_index(drop=True)
+    t["Exit Year"]=t["Exit Date"].dt.year
+    streak_rows=[]
+    streak_id=0
+    current=[]
+    for _,row in t.iterrows():
+        if row["Net P&L"] < 0:
+            current.append(row)
+        else:
+            if current:
+                streak_id+=1
+                streak_rows.append({"Streak ID":streak_id,"Losing Trades":len(current),
+                    "Start Exit Date":current[0]["Exit Date"].date(),"End Exit Date":current[-1]["Exit Date"].date(),
+                    "Total Loss ₹":round(sum(x["Net P&L"] for x in current),2),
+                    "Stocks":", ".join(str(x["Stock"]) for x in current),
+                    "Trade Sequence":" | ".join(f'{x["Stock"]} {x["Exit Date"].date()} ₹{x["Net P&L"]:.0f}' for x in current)})
+                current=[]
+    if current:
+        streak_id+=1
+        streak_rows.append({"Streak ID":streak_id,"Losing Trades":len(current),
+            "Start Exit Date":current[0]["Exit Date"].date(),"End Exit Date":current[-1]["Exit Date"].date(),
+            "Total Loss ₹":round(sum(x["Net P&L"] for x in current),2),
+            "Stocks":", ".join(str(x["Stock"]) for x in current),
+            "Trade Sequence":" | ".join(f'{x["Stock"]} {x["Exit Date"].date()} ₹{x["Net P&L"]:.0f}' for x in current)})
+    streaks=pd.DataFrame(streak_rows)
+    if not streaks.empty:
+        streaks=streaks.sort_values(["Losing Trades","Total Loss ₹"],ascending=[False,True]).reset_index(drop=True)
+    stock_rows=[]
+    for stock,part in t.groupby("Stock"):
+        part=part.sort_values(["Exit Date","Entry Date"])
+        run=best=0
+        for pnl in part["Net P&L"]:
+            run=run+1 if pnl<0 else 0
+            best=max(best,run)
+        stock_rows.append({"Stock":stock,"Closed Trades":len(part),"Wins":int((part["Net P&L"]>0).sum()),
+            "Losses":int((part["Net P&L"]<0).sum()),"Net P&L ₹":round(part["Net P&L"].sum(),2),
+            "Average Loss ₹":round(part.loc[part["Net P&L"]<0,"Net P&L"].mean(),2) if (part["Net P&L"]<0).any() else 0,
+            "Max Consecutive Losses":best})
+    year_rows=[]
+    for year,part in t.groupby("Exit Year",dropna=True):
+        part=part.sort_values(["Exit Date","Entry Date","Stock"])
+        run=best=0
+        for pnl in part["Net P&L"]:
+            run=run+1 if pnl<0 else 0
+            best=max(best,run)
+        year_rows.append({"Year":int(year),"Closed Trades":len(part),"Wins":int((part["Net P&L"]>0).sum()),
+            "Losses":int((part["Net P&L"]<0).sum()),"Net P&L ₹":round(part["Net P&L"].sum(),2),
+            "Max Consecutive Losses":best})
+    return streaks,pd.DataFrame(stock_rows),pd.DataFrame(year_rows)
+
+
 def create_zip(state):
     mem=io.BytesIO()
     with zipfile.ZipFile(mem,"w",zipfile.ZIP_DEFLATED) as z:
         for key,frame in state["reports"].items():
             if isinstance(frame,pd.DataFrame) and not frame.empty:
-                z.writestr(f"11_17_{key}.csv",frame.to_csv(index=False).encode("utf-8"))
+                z.writestr(f"11_18_{key}.csv",frame.to_csv(index=False).encode("utf-8"))
         z.writestr("README.txt",
-            "KJ AI Trader 11.17\nHistorical virtual simulation only. No broker connection or live orders.\n"
-            "Exit optimization changes signal-exit rules only. Results depend on data and simulation assumptions.")
+            "KJ AI Trader 11.18\nHistorical virtual simulation only. No broker connection or live orders.\n"
+            "11.17 exit tests are retained. NEW EMA50 stop variants change ATR stop distance to 1.5x, 2.0x and 2.5x; target remains 2R. Results depend on data and simulation assumptions.")
     mem.seek(0)
     return mem.getvalue()
 
 
 # SIDEBAR
-st.sidebar.header("11.17 Research Settings")
+st.sidebar.header("11.18 Research Settings")
 period_label=st.sidebar.selectbox("Historical period",list(PERIODS),index=3)
 capital=st.sidebar.number_input("Starting virtual capital (₹)",10000,10000000,100000,10000)
 risk=st.sidebar.slider("Selected risk budget per trade (%)",0.25,3.0,1.0,0.25)
 allocation=st.sidebar.slider("Maximum allocation per stock (%)",5,50,20,5)
 base_cost=st.sidebar.number_input("Transaction cost per side (BPS)",0,100,10,1)
-run=st.sidebar.button("RUN 11.17 EXIT RESEARCH",type="primary",use_container_width=True)
+run=st.sidebar.button("RUN 11.18 RESEARCH",type="primary",use_container_width=True)
 st.sidebar.caption("Historical virtual simulation only. No broker connection or live orders.")
-st.info("11.17 compares six exit configurations. Entry conditions, ATR stop mechanics, target mechanics, risk, allocation and costs remain unchanged within each matching strategy family.")
+st.info("11.18 preserves all six 11.17 exit configurations and adds NEW EMA50 ATR stop tests, losing-streak analysis and stock-level OLD vs NEW EMA50 comparison. Entry conditions, ATR stop mechanics, target mechanics, risk, allocation and costs remain unchanged within each matching strategy family.")
 
 if run:
     data_map,errors={},{}
@@ -426,7 +484,7 @@ if run:
     if not data_map:
         st.error("No stock data could be loaded. Try again later.")
     else:
-        # Six shared-capital portfolio exit tests
+        # Preserve the six 11.17 tests, then add three NEW EMA50 ATR-stop variants.
         portfolio_results={}
         portfolio_rows=[]
         yearly_rows=[]
@@ -435,7 +493,7 @@ if run:
         diagnostics_rows=[]
         exit_rows=[]
         monthly_trade_rows=[]
-        status.write("Running six portfolio exit tests...")
+        status.write("Running six baseline exit tests...")
         for test in TESTS:
             result=run_portfolio(data_map,test,capital,risk,allocation,base_cost)
             portfolio_results[test]=result
@@ -453,6 +511,26 @@ if run:
             diagnostics_rows.extend(diag.to_dict("records"))
             exit_rows.extend(exits.to_dict("records"))
             monthly_trade_rows.extend(months.to_dict("records"))
+
+        stop_variant_results={}
+        stop_variant_rows=[]
+        stop_variant_year_rows=[]
+        stop_variant_trade_rows=[]
+        status.write("Testing NEW EMA50 ATR stop distances: 1.5x / 2.0x / 2.5x...")
+        for mult in [1.5,2.0,2.5]:
+            label=f"NEW EMA50 STOP {mult:.1f} ATR"
+            r=run_portfolio(data_map,"NEW EMA50",capital,risk,allocation,base_cost,stop_atr_multiplier=mult)
+            stop_variant_results[label]=r
+            if r is None: continue
+            stop_variant_rows.append({"Test":label,"Stop ATR":mult,"Target":f"2R (based on {mult:.1f} ATR stop)",**result_row(label,r,base_cost)})
+            for _,yr in r["Yearly"].iterrows():
+                stop_variant_year_rows.append({"Test":label,"Stop ATR":mult,"Year":int(yr.Year),"Return %":round(yr["Return %"],2)})
+            if not r["Trades DF"].empty:
+                tmp=r["Trades DF"].copy(); tmp["Test"]=label; tmp["Stop ATR"]=mult
+                stop_variant_trade_rows.extend(tmp.to_dict("records"))
+        stop_variant_summary=pd.DataFrame(stop_variant_rows)
+        stop_variant_yearly=pd.DataFrame(stop_variant_year_rows)
+        stop_variant_trades=pd.DataFrame(stop_variant_trade_rows)
 
         portfolio_summary=pd.DataFrame(portfolio_rows)
         portfolio_yearly=pd.DataFrame(yearly_rows)
@@ -493,6 +571,20 @@ if run:
             individual_trades["Test"]=individual_trades["Strategy"]
         individual_diag,individual_exit,individual_month_trade=trade_diagnostics(individual_trades,["Stock","Test"])
 
+        # Direct per-stock comparison: OLD BASELINE versus NEW EMA50 (same capital/settings).
+        stock_comparison_rows=[]
+        for stock,frame in data_map.items():
+            for test in ["OLD BASELINE","NEW EMA50"]:
+                rr=run_portfolio({stock:frame},test,capital,risk,allocation,base_cost)
+                if rr is not None:
+                    stock_comparison_rows.append({"Stock":stock,**result_row(test,rr,base_cost),
+                        "Average Win ₹":round(rr["Trades DF"].loc[rr["Trades DF"]["Net P&L"]>0,"Net P&L"].mean(),2) if (rr["Trades DF"]["Net P&L"]>0).any() else 0,
+                        "Average Loss ₹":round(rr["Trades DF"].loc[rr["Trades DF"]["Net P&L"]<0,"Net P&L"].mean(),2) if (rr["Trades DF"]["Net P&L"]<0).any() else 0})
+        stock_comparison=pd.DataFrame(stock_comparison_rows)
+
+        new_ema50_trades=portfolio_results.get("NEW EMA50",{}).get("Trades DF",pd.DataFrame()) if portfolio_results.get("NEW EMA50") else pd.DataFrame()
+        streak_sequences,streak_by_stock,streak_by_year=losing_streak_reports(new_ema50_trades)
+
         # Signal-exit impact isolates the net contribution of NEXT-OPEN SIGNAL EXIT trades.
         signal_impact=[]
         for test in TESTS:
@@ -526,7 +618,7 @@ if run:
             stock_ranking=stock_ranking.sort_values(["Test","Quality Score"],ascending=[True,False]).reset_index(drop=True)
             stock_ranking.insert(0,"Rank",stock_ranking.groupby("Test").cumcount()+1)
 
-        settings={"Version":"11.17","Period":period_label,"Starting capital ₹":capital,
+        settings={"Version":"11.18","Period":period_label,"Starting capital ₹":capital,
             "Selected risk %":risk,"Maximum allocation %":allocation,
             "Transaction cost BPS/side":base_cost,"Loaded stocks":", ".join(data_map)}
         reports={
@@ -545,7 +637,14 @@ if run:
             "individual_trade_diagnostics":individual_diag,
             "individual_exit_reason_analysis":individual_exit,
             "individual_monthly_trade_analysis":individual_month_trade,
-            "individual_trades":individual_trades
+            "individual_trades":individual_trades,
+            "new_ema50_atr_stop_comparison":stop_variant_summary,
+            "new_ema50_atr_stop_yearly":stop_variant_yearly,
+            "new_ema50_atr_stop_trades":stop_variant_trades,
+            "old_vs_new_ema50_stock_comparison":stock_comparison,
+            "new_ema50_losing_streak_sequences":streak_sequences,
+            "new_ema50_losing_streak_by_stock":streak_by_stock,
+            "new_ema50_losing_streak_by_year":streak_by_year
         }
         state={"settings":settings,"errors":errors,"portfolio_results":portfolio_results,
             "portfolio_summary":portfolio_summary,"portfolio_yearly":portfolio_yearly,
@@ -556,12 +655,16 @@ if run:
             "individual_costs":individual_costs,"individual_ranking":stock_ranking,
             "individual_diag":individual_diag,"individual_exit":individual_exit,
             "individual_month_trade":individual_month_trade,"individual_trades":individual_trades,
+            "stop_variant_results":stop_variant_results,"stop_variant_summary":stop_variant_summary,
+            "stop_variant_yearly":stop_variant_yearly,"stop_variant_trades":stop_variant_trades,
+            "stock_comparison":stock_comparison,"streak_sequences":streak_sequences,
+            "streak_by_stock":streak_by_stock,"streak_by_year":streak_by_year,
             "reports":reports}
-        st.session_state["r1117"]=state
+        st.session_state["r1118"]=state
         progress.progress(1.0)
-        status.success("11.17 EXIT RESEARCH COMPLETED.")
+        status.success("11.18 RESEARCH COMPLETED.")
 
-state=st.session_state.get("r1117")
+state=st.session_state.get("r1118")
 if state:
     st.divider()
     st.header("1. Research Settings")
@@ -597,43 +700,65 @@ if state:
         fig.update_layout(title=f"{test} — Equity Curve",yaxis_title="Portfolio Equity (₹)",height=320)
         st.plotly_chart(fig,use_container_width=True)
 
-    st.header("7. Individual Stock Baseline Results")
+    st.header("7. NEW EMA50 ATR Stop Equity Curves")
+    for test,r in state["stop_variant_results"].items():
+        if r is None: continue
+        st.subheader(test)
+        c=st.columns(4)
+        c[0].metric("Return",f'{r["Return %"]:.2f}%')
+        c[1].metric("Profit Factor",pf_text(r["Profit Factor"]))
+        c[2].metric("Max Drawdown",f'{r["Max Drawdown %"]:.2f}%')
+        c[3].metric("Positive Years",f'{r["Positive Years"]}/{r["Total Years"]}')
+        fig=go.Figure(); fig.add_trace(go.Scatter(x=r["Equity"].index,y=r["Equity"]["Equity"],mode="lines",name=test))
+        fig.add_hline(y=state["settings"]["Starting capital ₹"],line_dash="dash",annotation_text="Starting Capital")
+        fig.update_layout(title=f"{test} — Equity Curve",yaxis_title="Portfolio Equity (₹)",height=300)
+        st.plotly_chart(fig,use_container_width=True)
+
+    st.header("8. Individual Stock Baseline Results")
     show_table("OLD / NEW / HYBRID baseline by stock",state["individual_summary"])
-    st.header("8. Individual Stock Quality Ranking")
+    st.header("9. Individual Stock Quality Ranking")
     st.caption("Heuristic score: Positive years 40%, PF 30%, Drawdown 20%, Return 10%.")
     show_table("Stock ranking",state["individual_ranking"])
-    st.header("9. Individual Stock Yearly Results")
+    st.header("10. Individual Stock Yearly Results")
     show_table("Annual returns",state["individual_yearly"])
-    st.header("10. Individual Stock Cost Stress Test")
+    st.header("11. Individual Stock Cost Stress Test")
     show_table("10 / 20 / 30 BPS per side",state["individual_costs"])
 
-    st.header("11. Portfolio Trade Diagnostics")
+    st.header("12. Portfolio Trade Diagnostics")
     show_table("Average win/loss and maximum losing streak",state["portfolio_trade_diag"])
     show_table("Exit reason analysis",state["portfolio_exit"])
     show_table("Monthly closed-trade analysis",state["portfolio_month_trade"])
-    st.header("12. Individual Trade Diagnostics")
+    st.header("13. Individual Trade Diagnostics")
     show_table("Stock-level average win/loss and losing streak",state["individual_diag"])
     show_table("Stock-level exit reason analysis",state["individual_exit"])
     show_table("Stock-level monthly closed-trade analysis",state["individual_month_trade"])
 
-    st.header("13. Complete Trade History")
+    st.header("14. Complete Trade History")
     show_table("Portfolio trades across all six tests",state["portfolio_trades"])
     show_table("Individual stock baseline trades",state["individual_trades"])
 
-    st.header("14. Download Reports")
+    st.header("15. NEW EMA50 Losing-Streak Investigation")
+    show_table("Longest losing streak sequences (ranked)",state["streak_sequences"])
+    show_table("Losing streak and loss statistics by stock",state["streak_by_stock"])
+    show_table("Losing streak and loss statistics by exit year",state["streak_by_year"])
+
+    st.header("16. OLD BASELINE vs NEW EMA50 — Individual Stocks")
+    show_table("Stock-by-stock comparison",state["stock_comparison"])
+
+    st.header("17. Download Reports")
     for key,frame in state["reports"].items():
         if frame is not None:
             st.download_button(f"Download {key.replace('_',' ').title()}",
                 data=frame.to_csv(index=False).encode("utf-8"),
-                file_name=f"11_17_{key}.csv",mime="text/csv",use_container_width=True)
-    st.download_button("📦 DOWNLOAD ALL 11.17 REPORTS — ZIP",
-        data=create_zip(state),file_name="KJ_AI_Trader_11_17_Complete_Research.zip",
+                file_name=f"11_18_{key}.csv",mime="text/csv",use_container_width=True)
+    st.download_button("📦 DOWNLOAD ALL 11.18 REPORTS — ZIP",
+        data=create_zip(state),file_name="KJ_AI_Trader_11_18_Complete_Research.zip",
         mime="application/zip",type="primary",use_container_width=True)
     if state["errors"]:
         st.header("Data Warnings")
         for stock,msg in state["errors"].items(): st.warning(f"{stock}: {msg}")
 else:
-    st.info("Settings select karke RUN 11.17 EXIT RESEARCH dabayein.")
+    st.info("Settings select karke RUN 11.18 RESEARCH dabayein.")
 
 st.divider()
-st.caption("KJ AI Trader 11.17 — Educational historical simulation only. No broker connection or live orders. Signals use the previous completed daily bar and entries use the next available open. Stop-first assumption applies when daily OHLC touches both stop and target. Costs are fixed BPS per side. Slippage, taxes, liquidity, corporate actions, data errors and actual execution may differ.")
+st.caption("KJ AI Trader 11.18 — Educational historical simulation only. No broker connection or live orders. Signals use the previous completed daily bar and entries use the next available open. Stop-first assumption applies when daily OHLC touches both stop and target. Costs are fixed BPS per side. Slippage, taxes, liquidity, corporate actions, data errors and actual execution may differ.")
