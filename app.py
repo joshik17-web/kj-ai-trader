@@ -7,7 +7,7 @@ import plotly.graph_objects as go
 
 st.set_page_config(page_title="KJ AI Trader 11.8", page_icon="📈", layout="wide")
 st.title("📈 KJ AI Trader 11.8")
-st.caption("Automated 4-Stock Historical Research | Consistency + Year-wise Analysis + One-Click Copy Report")
+st.caption("Automated 4-Stock Historical Research | Stock Consistency + Year-wise Analysis + One-Click Copy Report")
 
 STOCKS = {
     "RELIANCE": "RELIANCE.NS",
@@ -20,7 +20,7 @@ PERIODS = {
     "1 Year": "1y",
     "2 Years": "2y",
     "5 Years": "5y",
-    "10 Years": "10y",
+    "10 Years": "10y"
 }
 
 STRATEGIES = ["OLD", "NEW", "HYBRID"]
@@ -60,7 +60,12 @@ st.sidebar.caption(
 )
 
 
+# ==========================================
+# INDICATORS
+# ==========================================
+
 def calculate_indicators(df):
+
     df = df.copy()
 
     for span in (20, 50, 200):
@@ -124,6 +129,10 @@ def calculate_indicators(df):
     ).dropna()
 
 
+# ==========================================
+# DOWNLOAD DATA
+# ==========================================
+
 @st.cache_data(ttl=3600)
 def download_stock_data(symbol, period):
 
@@ -163,6 +172,10 @@ def download_stock_data(symbol, period):
 
     return calculate_indicators(df)
 
+
+# ==========================================
+# STRATEGY SIGNALS
+# ==========================================
 
 def get_signals(df, strategy):
 
@@ -222,6 +235,10 @@ def get_signals(df, strategy):
 
     return buy.fillna(False), exit_signal.fillna(False)
 
+
+# ==========================================
+# RESULT SUMMARY
+# ==========================================
 
 def summarize_backtest(
     equity, trades, starting_capital, buy_hold_return, yearly
@@ -305,6 +322,10 @@ def make_yearly(equity, starting_capital):
         "Return %": yearly_returns.values
     }).dropna()
 
+
+# ==========================================
+# INDIVIDUAL STOCK BACKTEST
+# ==========================================
 
 def run_single_stock_backtest(
     df, strategy, starting_capital, risk, allocation, bps
@@ -416,23 +437,19 @@ def run_single_stock_backtest(
                 })
 
                 qty = 0
-
                 entry_price = 0.0
                 entry_fee = 0.0
                 stop_price = 0.0
                 target_price = 0.0
                 highest_close = 0.0
-
                 entry_date = None
+
                 closed_today = True
 
         if qty == 0 and not closed_today and previous_buy and atr > 0:
 
             entry = op
-
-            stop_distance = (
-                3 if trailing else 2
-            ) * atr
+            stop_distance = (3 if trailing else 2) * atr
 
             risk_amount = cash * risk / 100
 
@@ -535,6 +552,10 @@ def run_single_stock_backtest(
     )
 
 
+# ==========================================
+# COMBINED PORTFOLIO BACKTEST
+# ==========================================
+
 def run_combined_portfolio(
     data_map, strategy, starting_capital, risk, allocation, bps
 ):
@@ -566,7 +587,6 @@ def run_combined_portfolio(
         return None
 
     cash = float(starting_capital)
-
     positions = {}
     trades = []
     equity_rows = []
@@ -719,9 +739,7 @@ def run_combined_portfolio(
 
             trailing = strategy == "HYBRID"
 
-            stop_distance = (
-                3 if trailing else 2
-            ) * atr
+            stop_distance = (3 if trailing else 2) * atr
 
             portfolio_equity = cash
 
@@ -747,9 +765,7 @@ def run_combined_portfolio(
                         else float(held_df["Close"].iloc[0])
                     )
 
-                portfolio_equity += (
-                    held_pos["qty"] * held_close
-                )
+                portfolio_equity += held_pos["qty"] * held_close
 
             risk_amount = portfolio_equity * risk / 100
 
@@ -758,9 +774,7 @@ def run_combined_portfolio(
                 if stop_distance > 0 else 0
             )
 
-            allocation_amount = (
-                portfolio_equity * allocation / 100
-            )
+            allocation_amount = portfolio_equity * allocation / 100
 
             allocation_qty = int(
                 allocation_amount / (op * (1 + fee_rate))
@@ -888,6 +902,10 @@ def run_combined_portfolio(
     )
 
 
+# ==========================================
+# RESULT ROW
+# ==========================================
+
 def result_row(stock, strategy, result):
 
     return {
@@ -904,27 +922,28 @@ def result_row(stock, strategy, result):
             if np.isfinite(result["profit_factor"])
             else "∞"
         ),
-        "Max Drawdown %": round(
-            result["max_drawdown"], 2
-        ),
+        "Max Drawdown %": round(result["max_drawdown"], 2),
         "Positive Years": (
-            f'{result["positive_years"]}/'
-            f'{result["total_years"]}'
+            f'{result["positive_years"]}/{result["total_years"]}'
         ),
     }
 
 
 # ==========================================
-# RUN COMPLETE RESEARCH
+# RUN RESEARCH
 # ==========================================
 
 if run_button:
 
-    st.session_state["kj117_results"] = {}
-    st.session_state["kj117_errors"] = {}
-    st.session_state["kj117_portfolios"] = {}
+    st.session_state["kj118_results"] = {}
+    st.session_state["kj118_errors"] = {}
+    st.session_state["kj118_portfolios"] = {}
 
-    st.session_state["kj117_period"] = period_name
+    st.session_state["kj118_period"] = period_name
+    st.session_state["kj118_capital"] = capital
+    st.session_state["kj118_risk"] = risk_pct
+    st.session_state["kj118_allocation"] = allocation_pct
+    st.session_state["kj118_cost"] = cost_bps
 
     progress = st.progress(0)
     status = st.empty()
@@ -990,20 +1009,20 @@ if run_button:
         for strategy in STRATEGIES
     }
 
-    st.session_state["kj117_results"] = stock_results
-    st.session_state["kj117_portfolios"] = portfolio_results
-    st.session_state["kj117_errors"] = errors
+    st.session_state["kj118_results"] = stock_results
+    st.session_state["kj118_portfolios"] = portfolio_results
+    st.session_state["kj118_errors"] = errors
 
     status.success("Historical backtesting completed.")
 
 
 # ==========================================
-# DISPLAY RESULTS
+# LOAD RESULTS
 # ==========================================
 
-results = st.session_state.get("kj117_results", {})
-portfolios = st.session_state.get("kj117_portfolios", {})
-errors = st.session_state.get("kj117_errors", {})
+results = st.session_state.get("kj118_results", {})
+portfolios = st.session_state.get("kj118_portfolios", {})
+errors = st.session_state.get("kj118_errors", {})
 
 if not results:
 
@@ -1013,6 +1032,13 @@ if not results:
     )
 
 else:
+
+    capital = st.session_state.get("kj118_capital", capital)
+    risk_pct = st.session_state.get("kj118_risk", risk_pct)
+    allocation_pct = st.session_state.get(
+        "kj118_allocation", allocation_pct
+    )
+    cost_bps = st.session_state.get("kj118_cost", cost_bps)
 
     st.divider()
     st.header("📊 Individual Stock Results")
@@ -1077,17 +1103,10 @@ else:
             stock_total += int(r["total_years"])
 
             if np.isfinite(r["profit_factor"]):
-                stock_pfs.append(
-                    float(r["profit_factor"])
-                )
+                stock_pfs.append(float(r["profit_factor"]))
 
-            stock_dds.append(
-                float(r["max_drawdown"])
-            )
-
-            stock_returns.append(
-                float(r["strategy_return"])
-            )
+            stock_dds.append(float(r["max_drawdown"]))
+            stock_returns.append(float(r["strategy_return"]))
 
             if not r["yearly"].empty:
 
@@ -1223,10 +1242,7 @@ else:
         height=380
     )
 
-    st.plotly_chart(
-        avg_fig,
-        use_container_width=True
-    )
+    st.plotly_chart(avg_fig, use_container_width=True)
 
     # ==========================================
     # COMBINED PORTFOLIO
@@ -1306,31 +1322,19 @@ else:
     if not summary.empty:
 
         part = summary.copy()
-
-        part.insert(
-            0, "Record Type", "INDIVIDUAL_STOCK_STRATEGY"
-        )
-
+        part.insert(0, "Record Type", "INDIVIDUAL_STOCK_STRATEGY")
         consolidated_parts.append(part)
 
     if not stock_year_df.empty:
 
         part = stock_year_df.copy()
-
-        part.insert(
-            0, "Record Type", "INDIVIDUAL_STOCK_YEAR"
-        )
-
+        part.insert(0, "Record Type", "INDIVIDUAL_STOCK_YEAR")
         consolidated_parts.append(part)
 
     if not portfolio_summary.empty:
 
         part = portfolio_summary.copy()
-
-        part.insert(
-            0, "Record Type", "COMBINED_PORTFOLIO"
-        )
-
+        part.insert(0, "Record Type", "COMBINED_PORTFOLIO")
         consolidated_parts.append(part)
 
     if consolidated_parts:
@@ -1394,10 +1398,7 @@ else:
         height=430
     )
 
-    st.plotly_chart(
-        equity_fig,
-        use_container_width=True
-    )
+    st.plotly_chart(equity_fig, use_container_width=True)
 
     # ==========================================
     # PORTFOLIO YEAR-WISE RESULTS
@@ -1474,11 +1475,10 @@ else:
         )
 
     # ==========================================
-    # 11.8 ONE-CLICK COPY ALL RESULTS
+    # ONE-CLICK COPY ALL RESULTS
     # ==========================================
 
     st.divider()
-
     st.header("📋 KJ AI Trader 11.8 — Copy All Results")
 
     st.caption(
@@ -1536,31 +1536,28 @@ else:
 
         for strategy, r in strategy_results.items():
 
-            if (
-                r is not None
-                and not r["trade_history"].empty
-            ):
+            if r is None or r["trade_history"].empty:
+                continue
 
-                trade_copy = r["trade_history"].copy()
+            trade_copy = r["trade_history"].copy()
 
-                trade_copy.insert(
-                    0, "Strategy", strategy
+            # FIX: Stock column already exists in trade history.
+            # Update it instead of inserting a duplicate column.
+            trade_copy["Stock"] = stock
+
+            # Strategy column does not exist, so insert it.
+            trade_copy.insert(0, "Strategy", strategy)
+
+            trade_sections.append(
+                make_copy_section(
+                    f"{stock} - {strategy} TRADE HISTORY",
+                    trade_copy
                 )
-
-                trade_copy.insert(
-                    0, "Stock", stock
-                )
-
-                trade_sections.append(
-                    make_copy_section(
-                        f"{stock} - {strategy} TRADE HISTORY",
-                        trade_copy
-                    )
-                )
+            )
 
     copy_report = (
         "KJ AI TRADER 11.8 - COMPLETE RESEARCH REPORT\n"
-        f"Historical Period: {st.session_state.get('kj117_period', 'Unknown')}\n"
+        f"Historical Period: {st.session_state.get('kj118_period', 'Unknown')}\n"
         f"Starting Capital: ₹{capital:,.2f}\n"
         f"Risk Per Trade: {risk_pct}%\n"
         f"Maximum Allocation: {allocation_pct}%\n"
@@ -1574,19 +1571,18 @@ else:
         copy_report += "\n===== DATA WARNINGS =====\n"
 
         for stock, message in errors.items():
-
             copy_report += f"{stock}: {message}\n"
 
     st.text_area(
-        "COMPLETE REPORT — Use the copy icon",
+        "COMPLETE REPORT — Select All and Copy",
         value=copy_report,
         height=450,
         key="kj118_copy_report"
     )
 
     st.caption(
-        "The text area contains the complete report, including "
-        "individual trades. Use Select All and Copy if needed."
+        "On mobile, tap inside the report, choose Select All, "
+        "then Copy. Paste the complete report into ChatGPT."
     )
 
     # ==========================================
@@ -1608,9 +1604,7 @@ else:
         key="kj118_strategy"
     )
 
-    result = results[selected_stock].get(
-        selected_strategy
-    )
+    result = results[selected_stock].get(selected_strategy)
 
     if result is not None:
 
@@ -1644,8 +1638,7 @@ else:
             f'Trades: **{result["trades"]}** | '
             f'Positive years: **{result["positive_years"]}/'
             f'{result["total_years"]}** | '
-            f'Average trade P&L: '
-            f'**₹{result["average_trade"]:,.2f}**'
+            f'Average trade P&L: **₹{result["average_trade"]:,.2f}**'
         )
 
         curve = go.Figure(
@@ -1712,7 +1705,6 @@ if errors:
     st.subheader("⚠️ Data / Backtest Warnings")
 
     for stock, message in errors.items():
-
         st.warning(f"{stock}: {message}")
 
 
