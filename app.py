@@ -584,9 +584,17 @@ if run:
             for test in ["OLD BASELINE","NEW EMA50"]:
                 rr=run_portfolio({stock:frame},test,capital,risk,allocation,base_cost)
                 if rr is not None:
+                    # A stock may have zero closed trades during the selected month.
+                    # In that case Trades DF is empty and has no columns; treat its averages as zero.
+                    trades_for_stock = rr.get("Trades DF", pd.DataFrame())
+                    pnl_for_stock = (trades_for_stock["Net P&L"]
+                                     if "Net P&L" in trades_for_stock.columns
+                                     else pd.Series(dtype=float))
+                    winning_pnl = pnl_for_stock[pnl_for_stock > 0]
+                    losing_pnl = pnl_for_stock[pnl_for_stock < 0]
                     stock_comparison_rows.append({"Stock":stock,**result_row(test,rr,base_cost),
-                        "Average Win ₹":round(rr["Trades DF"].loc[rr["Trades DF"]["Net P&L"]>0,"Net P&L"].mean(),2) if (rr["Trades DF"]["Net P&L"]>0).any() else 0,
-                        "Average Loss ₹":round(rr["Trades DF"].loc[rr["Trades DF"]["Net P&L"]<0,"Net P&L"].mean(),2) if (rr["Trades DF"]["Net P&L"]<0).any() else 0})
+                        "Average Win ₹":round(winning_pnl.mean(),2) if not winning_pnl.empty else 0,
+                        "Average Loss ₹":round(losing_pnl.mean(),2) if not losing_pnl.empty else 0})
         stock_comparison=pd.DataFrame(stock_comparison_rows)
 
         # ATR-specific losing-streak reports: never mix 1.5x, 2.0x and 2.5x trades.
