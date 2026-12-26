@@ -582,8 +582,29 @@ if run:
                         "Average Loss ₹":round(rr["Trades DF"].loc[rr["Trades DF"]["Net P&L"]<0,"Net P&L"].mean(),2) if (rr["Trades DF"]["Net P&L"]<0).any() else 0})
         stock_comparison=pd.DataFrame(stock_comparison_rows)
 
-        new_ema50_trades=portfolio_results.get("NEW EMA50",{}).get("Trades DF",pd.DataFrame()) if portfolio_results.get("NEW EMA50") else pd.DataFrame()
-        streak_sequences,streak_by_stock,streak_by_year=losing_streak_reports(new_ema50_trades)
+        # ATR-specific losing-streak reports: never mix 1.5x, 2.0x and 2.5x trades.
+        atr_streak_sequence_frames=[]
+        atr_streak_stock_frames=[]
+        atr_streak_year_frames=[]
+        for mult, label in [(1.5, "NEW EMA50 STOP 1.5 ATR"),
+                            (2.0, "NEW EMA50 STOP 2.0 ATR"),
+                            (2.5, "NEW EMA50 STOP 2.5 ATR")]:
+            variant=stop_variant_results.get(label)
+            variant_trades=(variant.get("Trades DF",pd.DataFrame()) if variant else pd.DataFrame())
+            seq,by_stock,by_year=losing_streak_reports(variant_trades)
+            for frame in (seq,by_stock,by_year):
+                if not frame.empty:
+                    frame.insert(0,"Stop ATR",mult)
+                    frame.insert(0,"Test",label)
+            if not seq.empty: atr_streak_sequence_frames.append(seq)
+            if not by_stock.empty: atr_streak_stock_frames.append(by_stock)
+            if not by_year.empty: atr_streak_year_frames.append(by_year)
+        streak_sequences=(pd.concat(atr_streak_sequence_frames,ignore_index=True)
+                          if atr_streak_sequence_frames else pd.DataFrame())
+        streak_by_stock=(pd.concat(atr_streak_stock_frames,ignore_index=True)
+                         if atr_streak_stock_frames else pd.DataFrame())
+        streak_by_year=(pd.concat(atr_streak_year_frames,ignore_index=True)
+                        if atr_streak_year_frames else pd.DataFrame())
 
         # Signal-exit impact isolates the net contribution of NEXT-OPEN SIGNAL EXIT trades.
         signal_impact=[]
@@ -642,9 +663,9 @@ if run:
             "new_ema50_atr_stop_yearly":stop_variant_yearly,
             "new_ema50_atr_stop_trades":stop_variant_trades,
             "old_vs_new_ema50_stock_comparison":stock_comparison,
-            "new_ema50_losing_streak_sequences":streak_sequences,
-            "new_ema50_losing_streak_by_stock":streak_by_stock,
-            "new_ema50_losing_streak_by_year":streak_by_year
+            "atr_wise_losing_streak_sequences":streak_sequences,
+            "atr_wise_losing_streak_by_stock":streak_by_stock,
+            "atr_wise_losing_streak_by_year":streak_by_year
         }
         state={"settings":settings,"errors":errors,"portfolio_results":portfolio_results,
             "portfolio_summary":portfolio_summary,"portfolio_yearly":portfolio_yearly,
@@ -737,10 +758,11 @@ if state:
     show_table("Portfolio trades across all six tests",state["portfolio_trades"])
     show_table("Individual stock baseline trades",state["individual_trades"])
 
-    st.header("15. NEW EMA50 Losing-Streak Investigation")
-    show_table("Longest losing streak sequences (ranked)",state["streak_sequences"])
-    show_table("Losing streak and loss statistics by stock",state["streak_by_stock"])
-    show_table("Losing streak and loss statistics by exit year",state["streak_by_year"])
+    st.header("15. ATR-Wise NEW EMA50 Losing-Streak Investigation")
+    st.caption("Har table mein Test aur Stop ATR diya hai. 1.5, 2.0 aur 2.5 ATR ke trades alag-alag calculate kiye gaye hain; inhe aapas mein mix nahi kiya gaya.")
+    show_table("ATR-wise longest portfolio losing sequences",state["streak_sequences"])
+    show_table("ATR-wise stock-level losses and maximum losing streak",state["streak_by_stock"])
+    show_table("ATR-wise year-level losses and maximum losing streak",state["streak_by_year"])
 
     st.header("16. OLD BASELINE vs NEW EMA50 — Individual Stocks")
     show_table("Stock-by-stock comparison",state["stock_comparison"])
