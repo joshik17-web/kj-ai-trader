@@ -6,19 +6,20 @@ import yfinance as yf
 import plotly.graph_objects as go
 
 # ==========================================
-# KJ AI TRADER 11.3
+# KJ AI TRADER 11.4
+# CONSISTENCY-FOCUSED PAPER BACKTEST
 # ==========================================
 
 st.set_page_config(
-    page_title="KJ AI Trader 11.3",
+    page_title="KJ AI Trader 11.4",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 KJ AI Trader 11.3")
+st.title("📈 KJ AI Trader 11.4")
 st.caption(
-    "7-Stock Research Dashboard | "
-    "OLD vs NEW Strategy | Historical Paper Backtesting"
+    "7-Stock Research | OLD vs NEW vs CONSISTENCY | "
+    "Year-wise Historical Paper Backtesting"
 )
 
 STOCKS = {
@@ -37,6 +38,8 @@ PERIODS = {
     "5 Years": "5y",
     "10 Years": "10y"
 }
+
+STRATEGIES = ["OLD", "NEW", "CONSISTENCY"]
 
 # ==========================================
 # SETTINGS
@@ -90,7 +93,7 @@ run_test = st.sidebar.button(
 
 st.sidebar.divider()
 st.sidebar.caption(
-    "Educational historical backtesting only. "
+    "Historical paper backtesting only. "
     "No live orders or trading execution."
 )
 
@@ -113,12 +116,7 @@ def download_stock(symbol, period):
         return pd.DataFrame()
 
     if isinstance(df.columns, pd.MultiIndex):
-
-        if "Close" in df.columns.get_level_values(0):
-            df.columns = df.columns.get_level_values(0)
-
-        elif "Close" in df.columns.get_level_values(1):
-            df.columns = df.columns.get_level_values(1)
+        df.columns = df.columns.get_level_values(0)
 
     required = ["Open", "High", "Low", "Close", "Volume"]
 
@@ -162,11 +160,11 @@ def calculate_indicators(df):
     loss = -delta.clip(upper=0)
 
     avg_gain = gain.ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     avg_loss = loss.ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
@@ -185,7 +183,7 @@ def calculate_indicators(df):
     ).max(axis=1)
 
     df["ATR"] = df["TR"].ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     df["VolumeMA"] = df["Volume"].rolling(20).mean()
@@ -194,8 +192,6 @@ def calculate_indicators(df):
         df["Volume"] /
         df["VolumeMA"].replace(0, np.nan)
     )
-
-    # ADX calculation
 
     up_move = df["High"].diff()
     down_move = -df["Low"].diff()
@@ -218,20 +214,16 @@ def calculate_indicators(df):
         index=df.index
     )
 
-    atr14 = df["TR"].ewm(
-        alpha=1/14, adjust=False
-    ).mean()
-
     plus_di = (
         100 * plus_dm.ewm(
-            alpha=1/14, adjust=False
-        ).mean() / atr14.replace(0, np.nan)
+            alpha=1 / 14, adjust=False
+        ).mean() / df["ATR"].replace(0, np.nan)
     )
 
     minus_di = (
         100 * minus_dm.ewm(
-            alpha=1/14, adjust=False
-        ).mean() / atr14.replace(0, np.nan)
+            alpha=1 / 14, adjust=False
+        ).mean() / df["ATR"].replace(0, np.nan)
     )
 
     dx = (
@@ -240,7 +232,7 @@ def calculate_indicators(df):
     )
 
     df["ADX"] = dx.ewm(
-        alpha=1/14, adjust=False
+        alpha=1 / 14, adjust=False
     ).mean()
 
     df["EMA50_Rising"] = (
@@ -249,7 +241,9 @@ def calculate_indicators(df):
 
     df["BelowEMA20"] = df["Close"] < df["EMA20"]
 
-    return df.dropna().copy()
+    return df.replace(
+        [np.inf, -np.inf], np.nan
+    ).dropna().copy()
 
 
 # ==========================================
@@ -260,7 +254,7 @@ def create_signals(df):
 
     df = df.copy()
 
-    # OLD 11.2 strategy
+    # OLD STRATEGY
 
     df["OLD_BUY"] = (
         (df["Close"] > df["EMA200"]) &
@@ -270,18 +264,32 @@ def create_signals(df):
         (df["VolumeRatio"] >= 0.8)
     )
 
-    # NEW 11.3 strategy
-    # Stronger trend and momentum confirmation
+    # NEW STRATEGY
 
     df["NEW_BUY"] = (
         (df["Close"] > df["EMA200"]) &
         (df["Close"] > df["EMA50"]) &
         (df["EMA20"] > df["EMA50"]) &
         (df["EMA50"] > df["EMA200"]) &
-        (df["EMA50_Rising"]) &
+        df["EMA50_Rising"] &
         (df["RSI"].between(52, 67)) &
         (df["VolumeRatio"] >= 0.9) &
         (df["ADX"] >= 18)
+    )
+
+    # CONSISTENCY STRATEGY
+    # Strong trend confirmation and improving ADX
+
+    df["CONSISTENCY_BUY"] = (
+        (df["Close"] > df["EMA200"]) &
+        (df["Close"] > df["EMA50"]) &
+        (df["EMA20"] > df["EMA50"]) &
+        (df["EMA50"] > df["EMA200"]) &
+        df["EMA50_Rising"] &
+        (df["RSI"].between(53, 68)) &
+        (df["VolumeRatio"] >= 0.9) &
+        (df["ADX"] >= 20) &
+        (df["ADX"] >= df["ADX"].shift(3))
     )
 
     return df
@@ -291,27 +299,36 @@ def create_signals(df):
 # BACKTEST ENGINE
 # ==========================================
 
-def run_backtest(df, strategy):
+def run_backtest(
+    df,
+    strategy,
+    starting_capital,
+    risk_fraction,
+    allocation_fraction,
+    cost_bps_value
+):
 
-    cash = float(initial_capital)
+    cash = float(starting_capital)
+
     position = 0
     entry_price = 0.0
     stop_price = 0.0
-    target_price = 0.0
+    target_price = None
     entry_fee = 0.0
     entry_date = None
-    entry_index = None
+    highest_close = 0.0
 
-    cost = cost_bps / 10000
+    cost = cost_bps_value / 10000
 
     trades = []
     equity_rows = []
+
+    signal_column = strategy + "_BUY"
 
     for i in range(len(df)):
 
         row = df.iloc[i]
         date = df.index[i]
-
         previous = df.iloc[i - 1] if i > 0 else None
 
         # ----------------------------------
@@ -323,19 +340,28 @@ def run_backtest(df, strategy):
             exit_price = None
             exit_reason = None
 
-            # Conservative stop priority
+            # Stop priority on daily candles
 
             if row["Low"] <= stop_price:
 
                 exit_price = stop_price
                 exit_reason = "Stop Loss"
 
-            elif row["High"] >= target_price:
+            elif (
+                target_price is not None and
+                row["High"] >= target_price
+            ):
 
                 exit_price = target_price
                 exit_reason = "Target"
 
             else:
+
+                two_day_weakness = (
+                    i >= 1 and
+                    bool(df["BelowEMA20"].iloc[i]) and
+                    bool(df["BelowEMA20"].iloc[i - 1])
+                )
 
                 if strategy == "OLD":
 
@@ -344,21 +370,24 @@ def run_backtest(df, strategy):
                         row["RSI"] < 45
                     )
 
-                else:
-
-                    two_day_weakness = (
-                        i >= 1 and
-                        df["BelowEMA20"].iloc[i] and
-                        df["BelowEMA20"].iloc[i - 1]
-                    )
+                elif strategy == "NEW":
 
                     exit_condition = (
                         two_day_weakness or
                         row["RSI"] < 42
                     )
 
+                else:
+
+                    exit_condition = (
+                        row["Close"] < row["EMA50"] or
+                        two_day_weakness or
+                        row["RSI"] < 40
+                    )
+
                 if exit_condition:
-                    exit_price = row["Close"]
+
+                    exit_price = float(row["Close"])
                     exit_reason = "Trend Exit"
 
             if exit_price is not None:
@@ -367,19 +396,14 @@ def run_backtest(df, strategy):
                     exit_price - entry_price
                 ) * position
 
-                exit_fee = (
-                    exit_price * position * cost
-                )
+                exit_fee = exit_price * position * cost
 
-                net_pnl = (
-                    gross_pnl - entry_fee - exit_fee
-                )
+                net_pnl = gross_pnl - entry_fee - exit_fee
 
-                cash += (
-                    exit_price * position - exit_fee
-                )
+                cash += exit_price * position - exit_fee
 
                 trades.append({
+                    "Strategy": strategy,
                     "Entry Date": entry_date,
                     "Exit Date": date,
                     "Entry Price": round(entry_price, 2),
@@ -397,23 +421,36 @@ def run_backtest(df, strategy):
                 entry_price = 0.0
                 entry_fee = 0.0
                 entry_date = None
-                entry_index = None
+                target_price = None
+                highest_close = 0.0
+
+        # ----------------------------------
+        # UPDATE CONSISTENCY TRAILING STOP
+        # New stop applies from next trading day
+        # ----------------------------------
+
+        if position > 0 and strategy == "CONSISTENCY":
+
+            highest_close = max(
+                highest_close,
+                float(row["Close"])
+            )
+
+            trailing_stop = (
+                highest_close - 3 * float(row["ATR"])
+            )
+
+            stop_price = max(
+                stop_price,
+                trailing_stop
+            )
 
         # ----------------------------------
         # ENTRY CHECK
-        # Signal from previous completed day
+        # Previous completed day's signal
         # ----------------------------------
 
-        if (
-            position == 0 and
-            previous is not None and
-            i > 0
-        ):
-
-            signal_column = (
-                "OLD_BUY" if strategy == "OLD"
-                else "NEW_BUY"
-            )
+        if position == 0 and previous is not None:
 
             if bool(previous[signal_column]):
 
@@ -429,20 +466,17 @@ def run_backtest(df, strategy):
                 ):
 
                     stop = entry - stop_distance
-                    target = entry + 2 * stop_distance
 
                     current_equity = cash
 
-                    risk_amount = (
-                        current_equity * risk_pct
-                    )
+                    risk_amount = current_equity * risk_fraction
 
                     risk_quantity = int(
                         risk_amount / stop_distance
                     )
 
                     allocation_quantity = int(
-                        (cash * allocation_pct) /
+                        (cash * allocation_fraction) /
                         (entry * (1 + cost))
                     )
 
@@ -464,10 +498,18 @@ def run_backtest(df, strategy):
                             position = quantity
                             entry_price = entry
                             stop_price = stop
-                            target_price = target
+
+                            # OLD and NEW use fixed 2R target.
+                            # CONSISTENCY uses trailing stop without fixed target.
+
+                            if strategy in ["OLD", "NEW"]:
+                                target_price = entry + 2 * stop_distance
+                            else:
+                                target_price = None
+
                             entry_fee = fee
                             entry_date = date
-                            entry_index = i
+                            highest_close = entry
 
         # ----------------------------------
         # EQUITY CALCULATION
@@ -475,9 +517,7 @@ def run_backtest(df, strategy):
 
         if position > 0:
 
-            market_value = (
-                position * row["Close"]
-            )
+            market_value = position * float(row["Close"])
 
             estimated_exit_fee = market_value * cost
 
@@ -486,6 +526,7 @@ def run_backtest(df, strategy):
             )
 
         else:
+
             equity = cash
 
         equity_rows.append({
@@ -494,7 +535,7 @@ def run_backtest(df, strategy):
         })
 
     # ----------------------------------
-    # CLOSE ANY OPEN POSITION AT LAST CLOSE
+    # CLOSE OPEN POSITION AT TEST END
     # ----------------------------------
 
     if position > 0:
@@ -508,13 +549,12 @@ def run_backtest(df, strategy):
 
         exit_fee = last_price * position * cost
 
-        net_pnl = (
-            gross_pnl - entry_fee - exit_fee
-        )
+        net_pnl = gross_pnl - entry_fee - exit_fee
 
         cash += last_price * position - exit_fee
 
         trades.append({
+            "Strategy": strategy,
             "Entry Date": entry_date,
             "Exit Date": last_date,
             "Entry Price": round(entry_price, 2),
@@ -533,9 +573,9 @@ def run_backtest(df, strategy):
         if equity_rows:
             equity_rows[-1]["Equity"] = cash
 
-    # ----------------------------------
+    # ======================================
     # METRICS
-    # ----------------------------------
+    # ======================================
 
     equity_df = pd.DataFrame(equity_rows)
 
@@ -545,12 +585,14 @@ def run_backtest(df, strategy):
     final_capital = float(cash)
 
     strategy_return = (
-        final_capital / initial_capital - 1
+        final_capital / starting_capital - 1
     ) * 100
 
+    # Buy and Hold benchmark with same allocation
+
     buy_hold_quantity = int(
-        initial_capital * allocation_pct /
-        (df["Open"].iloc[0] * (1 + cost))
+        starting_capital * allocation_fraction /
+        (float(df["Open"].iloc[0]) * (1 + cost))
     )
 
     buy_hold_entry = float(df["Open"].iloc[0])
@@ -562,31 +604,39 @@ def run_backtest(df, strategy):
     )
 
     buy_hold_final = (
-        initial_capital - buy_hold_cost +
+        starting_capital - buy_hold_cost +
         buy_hold_quantity *
         float(df["Close"].iloc[-1]) *
         (1 - cost)
     )
 
     buy_hold_return = (
-        buy_hold_final / initial_capital - 1
+        buy_hold_final / starting_capital - 1
     ) * 100
+
+    # Buy and Hold equity curve
+
+    buy_hold_equity = (
+        starting_capital - buy_hold_cost +
+        buy_hold_quantity * df["Close"] * (1 - cost)
+    )
+
+    buy_hold_peak = buy_hold_equity.cummax()
+
+    buy_hold_dd = (
+        buy_hold_equity / buy_hold_peak - 1
+    ) * 100
+
+    buy_hold_max_dd = float(buy_hold_dd.min())
 
     trade_df = pd.DataFrame(trades)
 
     if not trade_df.empty:
 
-        wins = trade_df[
-            trade_df["Net P&L"] > 0
-        ]
+        wins = trade_df[trade_df["Net P&L"] > 0]
+        losses = trade_df[trade_df["Net P&L"] < 0]
 
-        losses = trade_df[
-            trade_df["Net P&L"] < 0
-        ]
-
-        win_rate = (
-            len(wins) / len(trade_df) * 100
-        )
+        win_rate = len(wins) / len(trade_df) * 100
 
         gross_profit = wins["Net P&L"].sum()
         gross_loss = abs(losses["Net P&L"].sum())
@@ -612,14 +662,63 @@ def run_backtest(df, strategy):
         equity_df["Peak"] - 1
     ) * 100
 
-    max_drawdown = float(
-        equity_df["Drawdown"].min()
+    max_drawdown = float(equity_df["Drawdown"].min())
+
+    # Yearly performance from year-end equity
+
+    yearly = equity_df.copy()
+
+    yearly["Year"] = pd.to_datetime(
+        yearly["Date"]
+    ).dt.year
+
+    year_end = (
+        yearly.groupby("Year")["Equity"]
+        .last()
+        .sort_index()
+    )
+
+    previous_equity = starting_capital
+    yearly_rows = []
+
+    for year, year_equity in year_end.items():
+
+        year_return = (
+            year_equity / previous_equity - 1
+        ) * 100
+
+        yearly_rows.append({
+            "Year": int(year),
+            "Return %": round(year_return, 2),
+            "Year End Equity": round(year_equity, 2)
+        })
+
+        previous_equity = year_equity
+
+    yearly_df = pd.DataFrame(yearly_rows)
+
+    positive_years = (
+        int((yearly_df["Return %"] > 0).sum())
+        if not yearly_df.empty else 0
+    )
+
+    total_years = len(yearly_df)
+
+    worst_year = (
+        float(yearly_df["Return %"].min())
+        if not yearly_df.empty else 0
+    )
+
+    average_year = (
+        float(yearly_df["Return %"].mean())
+        if not yearly_df.empty else 0
     )
 
     return {
         "strategy": strategy,
         "strategy_return": strategy_return,
         "buy_hold_return": buy_hold_return,
+        "buy_hold_max_dd": buy_hold_max_dd,
         "final_capital": final_capital,
         "buy_hold_final": buy_hold_final,
         "trades": len(trade_df),
@@ -627,7 +726,12 @@ def run_backtest(df, strategy):
         "profit_factor": profit_factor,
         "max_drawdown": max_drawdown,
         "average_trade": average_trade,
+        "positive_years": positive_years,
+        "total_years": total_years,
+        "worst_year": worst_year,
+        "average_year": average_year,
         "equity": equity_df,
+        "yearly": yearly_df,
         "trade_history": trade_df
     }
 
@@ -648,9 +752,7 @@ def execute_all():
 
     for index, (name, info) in enumerate(STOCKS.items()):
 
-        status.write(
-            f"Downloading and testing {name}..."
-        )
+        status.write(f"Testing {name}...")
 
         try:
 
@@ -672,20 +774,36 @@ def execute_all():
                 progress.progress((index + 1) / total)
                 continue
 
-            old_result = run_backtest(data, "OLD")
-            new_result = run_backtest(data, "NEW")
+            stock_results = {}
 
-            if old_result is None or new_result is None:
-                errors[name] = "Backtest could not be completed"
-            else:
+            for strategy in STRATEGIES:
+
+                result = run_backtest(
+                    data,
+                    strategy,
+                    initial_capital,
+                    risk_pct,
+                    allocation_pct,
+                    cost_bps
+                )
+
+                if result is not None:
+                    stock_results[strategy] = result
+
+            if len(stock_results) == 3:
+
                 results[name] = {
                     "sector": info["sector"],
                     "data": data,
-                    "OLD": old_result,
-                    "NEW": new_result
+                    **stock_results
                 }
 
+            else:
+
+                errors[name] = "Backtest could not be completed"
+
         except Exception as e:
+
             errors[name] = str(e)
 
         progress.progress((index + 1) / total)
@@ -699,170 +817,14 @@ def execute_all():
 # SESSION STATE
 # ==========================================
 
-if "kj113_results" not in st.session_state:
-    st.session_state["kj113_results"] = {}
+if "kj114_results" not in st.session_state:
+    st.session_state["kj114_results"] = {}
 
-if "kj113_errors" not in st.session_state:
-    st.session_state["kj113_errors"] = {}
+if "kj114_errors" not in st.session_state:
+    st.session_state["kj114_errors"] = {}
 
-if "kj113_period" not in st.session_state:
-    st.session_state["kj113_period"] = None
+if "kj114_period" not in st.session_state:
+    st.session_state["kj114_period"] = None
 
-
-if run_test:
-
-    results, errors = execute_all()
-
-    st.session_state["kj113_results"] = results
-    st.session_state["kj113_errors"] = errors
-    st.session_state["kj113_period"] = period_label
-
-
-results = st.session_state["kj113_results"]
-errors = st.session_state["kj113_errors"]
-
-if not results:
-
-    st.info(
-        "Select settings in the sidebar and click "
-        "'RUN 7-STOCK BACKTEST' to begin."
-    )
-
-    st.stop()
-
-
-if st.session_state["kj113_period"] != period_label:
-
-    st.warning(
-        "The selected period has changed. "
-        "Run the backtest again to update the results."
-    )
-
-    st.stop()
-
-
-# ==========================================
-# DASHBOARD
-# ==========================================
-
-st.divider()
-st.header("📊 OLD vs NEW Multi-Stock Dashboard")
-
-rows = []
-
-for name, item in results.items():
-
-    old = item["OLD"]
-    new = item["NEW"]
-
-    rows.append({
-        "Stock": name,
-        "Sector": item["sector"],
-        "OLD Return %": round(old["strategy_return"], 2),
-        "NEW Return %": round(new["strategy_return"], 2),
-        "Buy & Hold %": round(new["buy_hold_return"], 2),
-        "OLD PF": round(old["profit_factor"], 2),
-        "NEW PF": round(new["profit_factor"], 2),
-        "NEW Win Rate %": round(new["win_rate"], 2),
-        "NEW Max DD %": round(new["max_drawdown"], 2),
-        "NEW Trades": new["trades"]
-    })
-
-summary = pd.DataFrame(rows)
-
-st.dataframe(
-    summary,
-    use_container_width=True,
-    hide_index=True
-)
-
-# ==========================================
-# OVERALL METRICS
-# ==========================================
-
-old_average = summary["OLD Return %"].mean()
-new_average = summary["NEW Return %"].mean()
-
-positive_count = int(
-    (summary["NEW Return %"] > 0).sum()
-)
-
-c1, c2, c3, c4 = st.columns(4)
-
-c1.metric(
-    "Stocks with Positive NEW Returns",
-    f"{positive_count} / {len(summary)}"
-)
-
-c2.metric(
-    "Stocks Tested",
-    len(summary)
-)
-
-c3.metric(
-    "OLD Average Return",
-    f"{old_average:.2f}%"
-)
-
-c4.metric(
-    "NEW Average Return",
-    f"{new_average:.2f}%",
-    delta=f"{new_average - old_average:+.2f}%"
-)
-
-st.divider()
-
-# ==========================================
-# SECTOR ANALYSIS
-# ==========================================
-
-st.header("🏭 Sector Performance")
-
-sector_summary = (
-    summary.groupby("Sector")[
-        ["OLD Return %", "NEW Return %", "Buy & Hold %"]
-    ]
-    .mean()
-    .round(2)
-    .reset_index()
-)
-
-st.dataframe(
-    sector_summary,
-    use_container_width=True,
-    hide_index=True
-)
-
-fig_sector = go.Figure()
-
-fig_sector.add_trace(
-    go.Bar(
-        x=sector_summary["Sector"],
-        y=sector_summary["OLD Return %"],
-        name="OLD Strategy"
-    )
-)
-
-fig_sector.add_trace(
-    go.Bar(
-        x=sector_summary["Sector"],
-        y=sector_summary["NEW Return %"],
-        name="NEW Strategy"
-    )
-)
-
-fig_sector.update_layout(
-    barmode="group",
-    title="Average Strategy Return by Sector",
-    yaxis_title="Return (%)",
-    template="plotly_dark"
-)
-
-st.plotly_chart(
-    fig_sector,
-    use_container_width=True
-)
-
-# ==========================================
-# STOCK ANALYSIS
-# ============================
+if "kj114_settings" not in st.session_state:
+    st.se
