@@ -4,14 +4,16 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
+import io
+import zipfile
 
 st.set_page_config(
-    page_title="KJ AI Trader 11.14",
+    page_title="KJ AI Trader 11.15",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 KJ AI Trader 11.14")
+st.title("📈 KJ AI Trader 11.15")
 st.caption(
     "Stock Quality Research | Monthly Performance | "
     "Risk Testing | Virtual Capital Only"
@@ -283,8 +285,6 @@ def monthly_table(result, starting_capital):
 
     month_end["Open Positions"] = (
         month_end["Open Positions"].fillna(0)
-        if "Open Positions" in month_end.columns
-        else 0
     )
 
     trades = result["Trades DF"].copy()
@@ -292,7 +292,6 @@ def monthly_table(result, starting_capital):
     if not trades.empty:
         trades["Exit Date"] = pd.to_datetime(trades["Exit Date"])
         trades["Month"] = trades["Exit Date"].dt.to_period("M")
-
         trades["Win"] = trades["Net P&L"] > 0
 
         grouped = trades.groupby("Month").agg(
@@ -322,6 +321,7 @@ def monthly_table(result, starting_capital):
         month_end["Monthly Win Rate %"] = 0.0
 
     month_end = month_end.reset_index()
+
     month_end.rename(
         columns={"Date": "Month End"},
         inplace=True
@@ -739,10 +739,172 @@ def result_row(stock, strategy, result, cost):
 
 
 # --------------------------------------------------
+# FINAL RESEARCH VERDICT
+# --------------------------------------------------
+
+def final_research_verdict(state):
+    summary = state["portfolio_summary"]
+
+    if summary.empty:
+        return pd.DataFrame([{
+            "Finding": "Insufficient data",
+            "Details": "Portfolio results are unavailable."
+        }])
+
+    rows = []
+
+    for _, row in summary.iterrows():
+        strategy = row["Strategy"]
+        result = state["portfolio_results"].get(strategy)
+
+        if result is None:
+            continue
+
+        positive_years = result["Positive Years"]
+        total_years = result["Total Years"]
+        pf = result["Profit Factor"]
+        ret = result["Return %"]
+        dd = result["Max Drawdown %"]
+
+        if (
+            ret > 0
+            and positive_years >= max(1, int(np.ceil(total_years * 0.6)))
+            and pf >= 1.2
+        ):
+            assessment = "Stronger historical profile"
+        elif ret > 0 and pf > 1:
+            assessment = "Mixed positive historical profile"
+        else:
+            assessment = "Weak or inconsistent historical profile"
+
+        rows.append({
+            "Strategy": strategy,
+            "Assessment": assessment,
+            "Return %": round(ret, 2),
+            "Profit Factor": pf_text(pf),
+            "Max Drawdown %": round(dd, 2),
+            "Positive Years": f"{positive_years}/{total_years}",
+            "Trades": result["Trades"]
+        })
+
+    verdict = pd.DataFrame(rows)
+
+    if not verdict.empty:
+        verdict = verdict.sort_values(
+            ["Assessment", "Return %"],
+            ascending=[True, False]
+        ).reset_index(drop=True)
+
+    return verdict
+
+
+# --------------------------------------------------
+# ZIP EXPORT
+# --------------------------------------------------
+
+def create_research_zip(state):
+    memory_file = io.BytesIO()
+
+    with zipfile.ZipFile(
+        memory_file, "w", zipfile.ZIP_DEFLATED
+    ) as archive:
+
+        def add_csv(name, frame):
+            if frame is not None and not frame.empty:
+                archive.writestr(
+                    name,
+                    frame.to_csv(index=False).encode("utf-8")
+                )
+
+        add_csv(
+            "11_15_individual_summary.csv",
+            state["individual_summary"]
+        )
+        add_csv(
+            "11_15_individual_yearly.csv",
+            state["individual_yearly"]
+        )
+        add_csv(
+            "11_15_individual_costs.csv",
+            state["individual_costs"]
+        )
+        add_csv(
+            "11_15_individual_trades.csv",
+            state["individual_trades"]
+        )
+        add_csv(
+            "11_15_selected_portfolios.csv",
+            state["selected_portfolios"]
+        )
+        add_csv(
+            "11_15_portfolio_summary.csv",
+            state["portfolio_summary"]
+        )
+        add_csv(
+            "11_15_portfolio_monthly.csv",
+            state["portfolio_monthly"]
+        )
+        add_csv(
+            "11_15_portfolio_yearly.csv",
+            state["portfolio_yearly"]
+        )
+        add_csv(
+            "11_15_risk_comparison.csv",
+            state["risk_comparison"]
+        )
+        add_csv(
+            "11_15_portfolio_costs.csv",
+            state["portfolio_costs"]
+        )
+        add_csv(
+            "11_15_portfolio_trades.csv",
+            state["portfolio_trades"]
+        )
+        add_csv(
+            "11_15_final_verdict.csv",
+            state["final_verdict"]
+        )
+
+        for strategy, ranking in state["rankings"].items():
+            add_csv(
+                f"11_15_{strategy.lower()}_ranking.csv",
+                ranking
+            )
+
+        settings_text = (
+            "KJ AI Trader 11.15 Research Settings\n\n"
+            + pd.Series(state["settings"]).to_string()
+        )
+
+        archive.writestr(
+            "11_15_research_settings.txt",
+            settings_text
+        )
+
+        if state["errors"]:
+            archive.writestr(
+                "11_15_data_warnings.txt",
+                pd.Series(state["errors"]).to_string()
+            )
+
+        archive.writestr(
+            "IMPORTANT_README.txt",
+            "KJ AI Trader 11.15\n"
+            "Historical virtual simulation only.\n"
+            "No broker connection or live orders.\n"
+            "Historical results do not predict future performance.\n"
+            "Results depend on data quality and simulation assumptions.\n"
+        )
+
+    memory_file.seek(0)
+    return memory_file.getvalue()
+
+
+# --------------------------------------------------
 # SIDEBAR
 # --------------------------------------------------
 
-st.sidebar.header("11.14 Research Settings")
+st.sidebar.header("11.15 Research Settings")
 
 period_label = st.sidebar.selectbox(
     "Historical period",
@@ -771,7 +933,7 @@ base_cost = st.sidebar.number_input(
 )
 
 run = st.sidebar.button(
-    "RUN 11.14 FULL RESEARCH",
+    "RUN 11.15 FULL RESEARCH",
     type="primary",
     use_container_width=True
 )
@@ -781,8 +943,8 @@ st.sidebar.caption(
 )
 
 st.info(
-    "11.14 adds monthly equity reporting, monthly trade statistics "
-    "and risk-level comparisons. All trades remain simulated."
+    "11.15 includes final research verdict and one-click ZIP report export. "
+    "All trades remain simulated."
 )
 
 
@@ -819,8 +981,6 @@ if run:
         st.error("No stock data could be loaded. Try again later.")
 
     else:
-        # INDIVIDUAL RESULTS
-
         individual_results = {}
         individual_summary = []
         individual_yearly = []
@@ -1086,10 +1246,11 @@ if run:
 
         risk_comparison = pd.DataFrame(risk_comparison)
 
-        # SAVE
+        # SAVE RESULTS
 
         state = {
             "settings": {
+                "Version": "11.15",
                 "Period": period_label,
                 "Starting capital ₹": capital,
                 "Selected risk %": risk,
@@ -1113,17 +1274,19 @@ if run:
             "risk_comparison": risk_comparison
         }
 
-        st.session_state["r1114"] = state
+        state["final_verdict"] = final_research_verdict(state)
+
+        st.session_state["r1115"] = state
 
         progress.progress(1.0)
-        status.success("11.14 FULL RESEARCH COMPLETED.")
+        status.success("11.15 FULL RESEARCH COMPLETED.")
 
 
 # --------------------------------------------------
 # RESULTS
 # --------------------------------------------------
 
-state = st.session_state.get("r1114")
+state = st.session_state.get("r1115")
 
 if state:
     st.divider()
@@ -1318,20 +1481,33 @@ if state:
         state["individual_trades"]
     )
 
-    st.header("15. Download Reports")
+    st.header("15. Final Research Verdict")
+
+    st.caption(
+        "This assessment summarizes historical backtest results only. "
+        "It does not identify a guaranteed profitable strategy."
+    )
+
+    show_table(
+        "Strategy-level historical assessment",
+        state["final_verdict"]
+    )
+
+    st.header("16. Download Reports")
 
     downloads = [
-        ("Individual Summary", state["individual_summary"], "11_14_individual_summary.csv"),
-        ("Individual Yearly Returns", state["individual_yearly"], "11_14_individual_yearly.csv"),
-        ("Individual Cost Test", state["individual_costs"], "11_14_individual_costs.csv"),
-        ("Selected Portfolios", state["selected_portfolios"], "11_14_selected_portfolios.csv"),
-        ("Portfolio Summary", state["portfolio_summary"], "11_14_portfolio_summary.csv"),
-        ("Portfolio Monthly Report", state["portfolio_monthly"], "11_14_monthly_report.csv"),
-        ("Portfolio Yearly Returns", state["portfolio_yearly"], "11_14_portfolio_yearly.csv"),
-        ("Risk Comparison", state["risk_comparison"], "11_14_risk_comparison.csv"),
-        ("Portfolio Cost Test", state["portfolio_costs"], "11_14_portfolio_costs.csv"),
-        ("Portfolio Trades", state["portfolio_trades"], "11_14_portfolio_trades.csv"),
-        ("Individual Trades", state["individual_trades"], "11_14_individual_trades.csv")
+        ("Individual Summary", state["individual_summary"], "11_15_individual_summary.csv"),
+        ("Individual Yearly Returns", state["individual_yearly"], "11_15_individual_yearly.csv"),
+        ("Individual Cost Test", state["individual_costs"], "11_15_individual_costs.csv"),
+        ("Selected Portfolios", state["selected_portfolios"], "11_15_selected_portfolios.csv"),
+        ("Portfolio Summary", state["portfolio_summary"], "11_15_portfolio_summary.csv"),
+        ("Portfolio Monthly Report", state["portfolio_monthly"], "11_15_monthly_report.csv"),
+        ("Portfolio Yearly Returns", state["portfolio_yearly"], "11_15_portfolio_yearly.csv"),
+        ("Risk Comparison", state["risk_comparison"], "11_15_risk_comparison.csv"),
+        ("Portfolio Cost Test", state["portfolio_costs"], "11_15_portfolio_costs.csv"),
+        ("Portfolio Trades", state["portfolio_trades"], "11_15_portfolio_trades.csv"),
+        ("Individual Trades", state["individual_trades"], "11_15_individual_trades.csv"),
+        ("Final Verdict", state["final_verdict"], "11_15_final_verdict.csv")
     ]
 
     for label, frame, filename in downloads:
@@ -1343,6 +1519,15 @@ if state:
             use_container_width=True
         )
 
+    st.download_button(
+        "📦 DOWNLOAD ALL REPORTS — 11.15 ZIP",
+        data=create_research_zip(state),
+        file_name="KJ_AI_Trader_11_15_Complete_Research.zip",
+        mime="application/zip",
+        type="primary",
+        use_container_width=True
+    )
+
     if state["errors"]:
         st.header("Data Warnings")
 
@@ -1351,7 +1536,7 @@ if state:
 
 else:
     st.info(
-        "Choose settings and press RUN 11.14 FULL RESEARCH."
+        "Choose settings and press RUN 11.15 FULL RESEARCH."
     )
 
 
@@ -1362,7 +1547,7 @@ else:
 st.divider()
 
 st.caption(
-    "KJ AI Trader 11.14 — Educational historical simulation only. "
+    "KJ AI Trader 11.15 — Educational historical simulation only. "
     "No broker connection, live orders or real-money trading. "
     "Signals use the previous completed daily bar and entries use "
     "the next available open. Stop-first assumptions apply when "
