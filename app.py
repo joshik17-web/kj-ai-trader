@@ -10,12 +10,12 @@ import plotly.graph_objects as go
 # ==========================================
 
 st.set_page_config(
-    page_title="KJ AI Trader 11.1",
+    page_title="KJ AI Trader 11.2",
     page_icon="📈",
     layout="wide"
 )
 
-st.title("📈 KJ AI Trader 11.1")
+st.title("📈 KJ AI Trader 11.2")
 st.caption("5-Stock Research & Historical Backtesting System")
 
 st.warning(
@@ -55,14 +55,12 @@ def get_data(ticker, period):
         raise ValueError("No market data available")
 
     if isinstance(df.columns, pd.MultiIndex):
-
         if "Close" in df.columns.get_level_values(0):
             df.columns = df.columns.get_level_values(0)
         else:
             df.columns = df.columns.get_level_values(1)
 
     required = ["Open", "High", "Low", "Close", "Volume"]
-
     df = df[required].copy()
 
     for col in required:
@@ -88,13 +86,11 @@ def get_data(ticker, period):
     delta = df["Close"].diff()
 
     gain = delta.clip(lower=0).ewm(
-        alpha=1/14,
-        adjust=False
+        alpha=1/14, adjust=False
     ).mean()
 
     loss = (-delta.clip(upper=0)).ewm(
-        alpha=1/14,
-        adjust=False
+        alpha=1/14, adjust=False
     ).mean()
 
     rs = gain / loss.replace(0, np.nan)
@@ -109,8 +105,7 @@ def get_data(ticker, period):
     ], axis=1).max(axis=1)
 
     df["ATR"] = tr.ewm(
-        alpha=1/14,
-        adjust=False
+        alpha=1/14, adjust=False
     ).mean()
 
     df["VolumeAvg"] = df["Volume"].rolling(20).mean()
@@ -363,22 +358,31 @@ def backtest(
         cash / initial_capital - 1
     ) * 100
 
-            buy_hold_investment = initial_capital * (allocation_pct / 100)
+    # FAIR BUY & HOLD BENCHMARK
+    # Same initial allocation as strategy
 
-    buy_hold_shares = int(
-        buy_hold_investment / df["Close"].iloc[0]
+    buy_hold_investment = (
+        initial_capital * allocation_pct / 100
     )
 
+    first_price = float(df["Close"].iloc[0])
+    last_price = float(df["Close"].iloc[-1])
+
+    buy_hold_shares = int(
+        buy_hold_investment / first_price
+    )
+
+    actual_investment = buy_hold_shares * first_price
+
     buy_hold_cost = (
-        buy_hold_shares
-        * df["Close"].iloc[0]
-        * cost_rate
+        actual_investment * cost_rate
+        + buy_hold_shares * last_price * cost_rate
     )
 
     buy_hold_final = (
         initial_capital
-        - buy_hold_investment
-        + buy_hold_shares * df["Close"].iloc[-1]
+        - actual_investment
+        + buy_hold_shares * last_price
         - buy_hold_cost
     )
 
@@ -422,18 +426,12 @@ capital = st.sidebar.number_input(
 
 risk_pct = st.sidebar.slider(
     "Risk per Trade (%)",
-    0.25,
-    2.0,
-    1.0,
-    0.25
+    0.25, 2.0, 1.0, 0.25
 )
 
 allocation_pct = st.sidebar.slider(
     "Maximum Capital Allocation (%)",
-    5,
-    50,
-    20,
-    5
+    5, 50, 20, 5
 )
 
 cost_bps = st.sidebar.number_input(
@@ -510,9 +508,7 @@ if st.button(
 if "kj11_results" in st.session_state:
 
     results = st.session_state["kj11_results"]
-
     errors = st.session_state.get("kj11_errors", {})
-
     result_period = st.session_state.get("kj11_period")
 
     if result_period != period:
@@ -563,7 +559,11 @@ if "kj11_results" in st.session_state:
 
         a, b = st.columns(2)
 
-        a.metric("Stocks with Positive Returns", f"{profitable} / {len(summary)}")
+        a.metric(
+            "Stocks with Positive Returns",
+            f"{profitable} / {len(summary)}"
+        )
+
         b.metric("Stocks Tested", len(summary))
 
     # DATA ERRORS
@@ -583,8 +583,6 @@ if "kj11_results" in st.session_state:
     st.divider()
     st.header("📊 Individual Stock Analysis")
 
-    # Always show all five stocks
-
     selected = st.selectbox(
         "Select Stock",
         list(STOCKS.keys()),
@@ -602,13 +600,22 @@ if "kj11_results" in st.session_state:
 
             st.subheader(f"{selected} Performance")
 
-            # METRICS
-
             a, b, c = st.columns(3)
 
-            a.metric("Strategy Return", f'{r["strategy_return"]:.2f}%')
-            b.metric("Buy & Hold Return", f'{r["buy_hold_return"]:.2f}%')
-            c.metric("Final Capital", f'₹{r["final_capital"]:,.2f}')
+            a.metric(
+                "Strategy Return",
+                f'{r["strategy_return"]:.2f}%'
+            )
+
+            b.metric(
+                "Buy & Hold Return",
+                f'{r["buy_hold_return"]:.2f}%'
+            )
+
+            c.metric(
+                "Final Capital",
+                f'₹{r["final_capital"]:,.2f}'
+            )
 
             a, b, c = st.columns(3)
 
@@ -625,8 +632,16 @@ if "kj11_results" in st.session_state:
 
             a, b, c = st.columns(3)
 
-            a.metric("Maximum Drawdown", f'{r["max_drawdown"]:.2f}%')
-            b.metric("Average Trade", f'{r["average_trade"]:.2f}%')
+            a.metric(
+                "Maximum Drawdown",
+                f'{r["max_drawdown"]:.2f}%'
+            )
+
+            b.metric(
+                "Average Trade",
+                f'{r["average_trade"]:.2f}%'
+            )
+
             c.metric("Open Position", "NO")
 
             # EQUITY CURVE
@@ -687,7 +702,6 @@ if "kj11_results" in st.session_state:
                 )
 
             else:
-
                 st.info("No completed trades in this period.")
 
         else:
