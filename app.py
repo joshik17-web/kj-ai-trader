@@ -4,8 +4,8 @@ import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="KJ AI Trader 11.27", page_icon="📈", layout="wide")
-st.title("KJ AI Trader 11.27")
+st.set_page_config(page_title="KJ AI Trader 11.28", page_icon="📈", layout="wide")
+st.title("KJ AI Trader 11.28")
 st.caption("Seven-Stock Research Scanner | Historical Paper Simulation | Audit")
 
 STOCKS = {
@@ -88,7 +88,15 @@ def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
             "profit_factor": np.nan,
             "max_drawdown_pct": 0.0,
             "open_position": False,
-        }
+            "realized_pnl": 0.0,
+            "unrealized_pnl": 0.0,
+            "average_win": np.nan,
+            "average_loss": np.nan,
+            "average_holding": np.nan,
+            "max_losing_streak": 0,
+            "first_date": df.index[0] if len(df) else None,
+            "last_date": df.index[-1] if len(df) else None,
+        }, pd.Series(dtype=float)
 
     fee_rate = fee_bps / 10000.0
     cash = float(initial_capital)
@@ -98,7 +106,8 @@ def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
     entry_fee = 0.0
     invested = 0.0
     trades = []
-    equity_points = []
+    # Include starting capital in the curve so drawdown has a valid baseline.
+    equity_points = [(df.index[200], cash)]
 
     # Evaluate signal on day i-1 and execute on day i open.
     for i in range(201, len(df)):
@@ -196,13 +205,15 @@ def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
     if equity_points:
         eq = pd.Series(
             [x[1] for x in equity_points],
-            index=[x[0] for x in equity_points],
+            index=pd.to_datetime([x[0] for x in equity_points]),
             dtype=float
         )
+        eq = eq[~eq.index.duplicated(keep="last")].sort_index()
         running_peak = eq.cummax()
         drawdown = (eq / running_peak - 1) * 100
         max_dd = float(drawdown.min())
     else:
+        eq = pd.Series(dtype=float)
         max_dd = 0.0
 
     if not trades_df.empty:
@@ -216,7 +227,23 @@ def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
 
     open_position = qty > 0
     open_position_value = qty * last_close if open_position else 0.0
-    open_unrealised = (last_close - entry_price) * qty - entry_fee if open_position else 0.0
+    estimated_exit_fee = open_position_value * fee_rate if open_position else 0.0
+    open_unrealised = (last_close - entry_price) * qty - entry_fee - estimated_exit_fee if open_position else 0.0
+    realized_pnl = float(trades_df["Net P&L ₹"].sum()) if not trades_df.empty else 0.0
+    if not trades_df.empty:
+        winning_trades = trades_df.loc[trades_df["Net P&L ₹"] > 0, "Net P&L ₹"]
+        losing_trades = trades_df.loc[trades_df["Net P&L ₹"] < 0, "Net P&L ₹"]
+        average_win = float(winning_trades.mean()) if len(winning_trades) else np.nan
+        average_loss = float(losing_trades.mean()) if len(losing_trades) else np.nan
+        average_holding = float(trades_df["Holding Sessions"].mean())
+        losing_flags = (trades_df["Net P&L ₹"] < 0).tolist()
+        streak = max_streak = 0
+        for is_loss in losing_flags:
+            streak = streak + 1 if is_loss else 0
+            max_streak = max(max_streak, streak)
+    else:
+        average_win = average_loss = average_holding = np.nan
+        max_streak = 0
 
     metrics = {
         "status": "OK",
@@ -233,8 +260,17 @@ def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
         "open_value": float(open_position_value),
         "open_unrealised": float(open_unrealised),
         "last_date": last_date,
+        "first_date": df.index[200] if len(df) > 200 else None,
+        "realized_pnl": realized_pnl,
+        "unrealized_pnl": float(open_unrealised),
+        "open_position_value": float(open_position_value),
+        "estimated_exit_fee": float(estimated_exit_fee),
+        "average_win": average_win,
+        "average_loss": average_loss,
+        "average_holding": average_holding,
+        "max_losing_streak": int(max_streak),
     }
-    return trades_df, metrics
+    return trades_df, metrics, eq
 
 # Sidebar settings
 st.sidebar.header("Research Settings")
@@ -348,11 +384,14 @@ st.markdown(
 summary_rows = []
 trade_records = []
 equity_metrics = {}
+equity_curves = {}
+annual_records = []
 for stock, frame in universe.items():
-    trades, metrics = run_paper_simulation(
+    trades, metrics, equity_curve = run_paper_simulation(
         frame, float(paper_capital), int(allocation_pct), int(fee_bps)
     )
     equity_metrics[stock] = metrics
+    equity_curves[stock] = equity_curve
     summary_rows.append({
         "Stock": stock,
         "Initial Virtual Capital ₹": round(metrics["initial_capital"], 2),
@@ -363,9 +402,22 @@ for stock, frame in universe.items():
         "Win Rate %": round(metrics["win_rate"], 2) if pd.notna(metrics["win_rate"]) else "—",
         "Profit Factor": round(metrics["profit_factor"], 2) if np.isfinite(metrics["profit_factor"]) else "∞",
         "Max Drawdown %": round(metrics["max_drawdown_pct"], 2),
+        "Realized P&L ₹": round(metrics.get("realized_pnl", 0.0), 2),
+        "Unrealized P&L ₹": round(metrics.get("unrealized_pnl", 0.0), 2),
         "Open Position": "Yes" if metrics["open_position"] else "No",
         "Status": metrics["status"],
     })
+    if not equity_curve.empty:
+        annual_end = equity_curve.resample("YE").last().dropna()
+        prior_equity = float(paper_capital)
+        for year_end, year_value in annual_end.items():
+            year_return = (float(year_value) / prior_equity - 1) * 100 if prior_equity else 0.0
+            annual_records.append({
+                "Stock": stock, "Year": int(year_end.year),
+                "Year-end Equity ₹": round(float(year_value), 2),
+                "Annual Return %": round(year_return, 2)
+            })
+            prior_equity = float(year_value)
     if not trades.empty:
         trades.insert(0, "Stock", stock)
         trade_records.append(trades)
@@ -406,6 +458,46 @@ else:
         mime="text/csv"
     )
 
+# Detailed diagnostics and calendar-year performance
+st.divider()
+st.header("3. Performance Diagnostics")
+diagnostic_rows = []
+for stock, metrics in equity_metrics.items():
+    diagnostic_rows.append({
+        "Stock": stock,
+        "Testing Start": metrics.get("first_date").date() if metrics.get("first_date") is not None else "—",
+        "Testing End": metrics.get("last_date").date() if metrics.get("last_date") is not None else "—",
+        "Average Winning Trade ₹": round(metrics.get("average_win"), 2) if pd.notna(metrics.get("average_win", np.nan)) else "—",
+        "Average Losing Trade ₹": round(metrics.get("average_loss"), 2) if pd.notna(metrics.get("average_loss", np.nan)) else "—",
+        "Average Holding Sessions": round(metrics.get("average_holding"), 1) if pd.notna(metrics.get("average_holding", np.nan)) else "—",
+        "Maximum Consecutive Losing Trades": metrics.get("max_losing_streak", 0),
+        "Open Position Value ₹": round(metrics.get("open_position_value", 0.0), 2),
+        "Estimated Exit Fee ₹": round(metrics.get("estimated_exit_fee", 0.0), 2),
+    })
+diagnostic_df = pd.DataFrame(diagnostic_rows)
+st.subheader("Trade and open-position diagnostics")
+st.dataframe(diagnostic_df, use_container_width=True, hide_index=True)
+st.download_button(
+    "Download Performance Diagnostics CSV",
+    diagnostic_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="KJ_11_28_performance_diagnostics.csv",
+    mime="text/csv"
+)
+
+annual_df = pd.DataFrame(annual_records)
+st.subheader("Calendar-year performance")
+if annual_df.empty:
+    st.info("Annual performance is unavailable for the selected data range.")
+else:
+    st.caption("Each calendar-year return is measured from the previous year-end equity; the first year starts from the virtual starting capital.")
+    st.dataframe(annual_df, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download Annual Performance CSV",
+        annual_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="KJ_11_28_annual_performance.csv",
+        mime="text/csv"
+    )
+
 st.download_button(
     "Download Paper Simulation Summary CSV",
     summary_df.to_csv(index=False).encode("utf-8-sig"),
@@ -415,7 +507,7 @@ st.download_button(
 
 # Selected stock charts and audit
 st.divider()
-st.header("3. Individual Stock Analysis")
+st.header("4. Individual Stock Analysis")
 data = universe.get(selected_stock)
 if data is None:
     st.warning("Selected stock data unavailable.")
@@ -444,7 +536,7 @@ rsi_fig.add_hline(y=30, line_dash="dash")
 rsi_fig.update_layout(height=260)
 st.plotly_chart(rsi_fig, use_container_width=True)
 
-st.header("4. Current Indicator Condition Audit")
+st.header("5. Current Indicator Condition Audit")
 conditions = {
     "Close above EMA200": bool(last["Above_EMA200"]) if pd.notna(last["Above_EMA200"]) else False,
     "EMA50 above EMA200": bool(last["EMA50_Above_EMA200"]) if pd.notna(last["EMA50_Above_EMA200"]) else False,
@@ -459,7 +551,7 @@ audit = pd.DataFrame([
 ])
 st.dataframe(audit, use_container_width=True, hide_index=True)
 
-st.header("5. Historical Indicator Audit")
+st.header("6. Historical Indicator Audit")
 audit_columns = [
     "Open", "High", "Low", "Close", "Volume", "EMA20", "EMA50",
     "EMA200", "RSI", "ATR", "VolumeRatio", "Above_EMA200",
@@ -469,7 +561,7 @@ audit_history = data[audit_columns].copy()
 audit_history.index.name = "Date"
 st.dataframe(audit_history.tail(100), use_container_width=True)
 
-st.header("6. Data Quality")
+st.header("7. Data Quality")
 quality = []
 for stock, frame in universe.items():
     quality.append({
@@ -481,7 +573,7 @@ for stock, frame in universe.items():
     })
 st.dataframe(pd.DataFrame(quality), use_container_width=True, hide_index=True)
 
-st.header("7. Download Research Data")
+st.header("8. Download Research Data")
 st.download_button(
     "Download Selected Stock Audit CSV",
     audit_history.to_csv().encode("utf-8-sig"),
@@ -491,7 +583,7 @@ st.download_button(
 st.download_button(
     "Download Universe Overview CSV",
     scanner_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="KJ_11_27_scanner_overview.csv",
+    file_name="KJ_11_28_scanner_overview.csv",
     mime="text/csv", use_container_width=True
 )
 
@@ -500,6 +592,6 @@ for stock, error in errors.items():
 
 st.divider()
 st.caption(
-    "KJ AI Trader 11.27 | Educational historical simulation only. "
+    "KJ AI Trader 11.28 | Educational historical simulation only. "
     "No broker connection, no live orders and no personalized trading recommendations."
 )
