@@ -4,9 +4,9 @@ import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="KJ AI Trader 11.26", page_icon="📈", layout="wide")
-st.title("KJ AI Trader 11.26")
-st.caption("Automated Market Data Research | Seven-Stock Scanner | Indicator Audit")
+st.set_page_config(page_title="KJ AI Trader 11.27", page_icon="📈", layout="wide")
+st.title("KJ AI Trader 11.27")
+st.caption("Seven-Stock Research Scanner | Historical Paper Simulation | Audit")
 
 STOCKS = {
     "RELIANCE": "RELIANCE.NS",
@@ -20,8 +20,10 @@ STOCKS = {
 
 @st.cache_data(ttl=1800)
 def load_data(symbol, period):
-    df = yf.download(symbol, period=period, interval="1d",
-                     auto_adjust=True, progress=False)
+    df = yf.download(
+        symbol, period=period, interval="1d",
+        auto_adjust=True, progress=False
+    )
     if df.empty:
         return pd.DataFrame()
     if isinstance(df.columns, pd.MultiIndex):
@@ -30,8 +32,8 @@ def load_data(symbol, period):
     if not all(c in df.columns for c in required):
         return pd.DataFrame()
     df = df[required].copy()
-    for c in required:
-        df[c] = pd.to_numeric(df[c], errors="coerce")
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     df.dropna(subset=["Open", "High", "Low", "Close"], inplace=True)
     df = df[~df.index.duplicated(keep="last")].sort_index()
     return calculate_indicators(df)
@@ -64,20 +66,197 @@ def calculate_indicators(df):
     d["EMA20_Above_EMA50"] = d["EMA20"] > d["EMA50"]
     return d.replace([np.inf, -np.inf], np.nan)
 
+def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
+    """
+    Educational historical simulation:
+    - Signal is evaluated using completed session data.
+    - Entry/exit is filled at the NEXT session open to avoid same-bar look-ahead.
+    - Long-only, one position at a time for each stock.
+    - Each stock is tested as an independent virtual account.
+    - Open position at end is marked to last close, not force-closed.
+    """
+    df = data.copy()
+    if len(df) < 210:
+        return pd.DataFrame(), {
+            "status": "Insufficient history",
+            "initial_capital": initial_capital,
+            "ending_equity": initial_capital,
+            "net_pnl": 0.0,
+            "return_pct": 0.0,
+            "closed_trades": 0,
+            "win_rate": np.nan,
+            "profit_factor": np.nan,
+            "max_drawdown_pct": 0.0,
+            "open_position": False,
+        }
+
+    fee_rate = fee_bps / 10000.0
+    cash = float(initial_capital)
+    qty = 0
+    entry_price = np.nan
+    entry_date = None
+    entry_fee = 0.0
+    invested = 0.0
+    trades = []
+    equity_points = []
+
+    # Evaluate signal on day i-1 and execute on day i open.
+    for i in range(201, len(df)):
+        signal_row = df.iloc[i - 1]
+        fill_row = df.iloc[i]
+        fill_date = df.index[i]
+        fill_open = float(fill_row["Open"])
+
+        if not np.isfinite(fill_open) or fill_open <= 0:
+            equity_points.append((fill_date, cash + (qty * float(fill_row["Close"]) if qty else 0)))
+            continue
+
+        exit_signal = (
+            pd.notna(signal_row["EMA50"]) and
+            pd.notna(signal_row["EMA20"]) and
+            (
+                signal_row["Close"] < signal_row["EMA50"] or
+                signal_row["EMA20"] < signal_row["EMA50"]
+            )
+        )
+
+        entry_signal = (
+            pd.notna(signal_row["EMA200"]) and
+            pd.notna(signal_row["EMA50"]) and
+            pd.notna(signal_row["EMA20"]) and
+            pd.notna(signal_row["EMA50_Change"]) and
+            pd.notna(signal_row["RSI"]) and
+            pd.notna(signal_row["VolumeRatio"]) and
+            signal_row["Close"] > signal_row["EMA200"] and
+            signal_row["EMA50"] > signal_row["EMA200"] and
+            signal_row["EMA20"] > signal_row["EMA50"] and
+            signal_row["EMA50_Change"] > 0 and
+            48 <= signal_row["RSI"] <= 68 and
+            signal_row["VolumeRatio"] >= 0.70
+        )
+
+        if qty > 0 and exit_signal:
+            gross_value = qty * fill_open
+            exit_fee = gross_value * fee_rate
+            gross_pnl = qty * (fill_open - entry_price)
+            net_pnl = gross_pnl - entry_fee - exit_fee
+            cash += gross_value - exit_fee
+            trades.append({
+                "Entry Date": entry_date,
+                "Exit Date": fill_date,
+                "Entry Price ₹": round(entry_price, 2),
+                "Exit Price ₹": round(fill_open, 2),
+                "Quantity": int(qty),
+                "Invested ₹": round(invested, 2),
+                "Gross P&L ₹": round(gross_pnl, 2),
+                "Entry Fee ₹": round(entry_fee, 2),
+                "Exit Fee ₹": round(exit_fee, 2),
+                "Net P&L ₹": round(net_pnl, 2),
+                "Return %": round((net_pnl / invested) * 100, 3) if invested else 0,
+                "Holding Sessions": int((df.index.get_loc(fill_date) - df.index.get_loc(entry_date))),
+                "Exit Reason": "Close below EMA50 or EMA20 below EMA50",
+            })
+            qty = 0
+            entry_price = np.nan
+            entry_date = None
+            entry_fee = 0.0
+            invested = 0.0
+
+        elif qty == 0 and entry_signal:
+            budget = min(cash, initial_capital * allocation_pct / 100.0)
+            # Quantity is calculated including the entry fee.
+            qty_candidate = int(budget / (fill_open * (1 + fee_rate)))
+            if qty_candidate > 0:
+                gross_cost = qty_candidate * fill_open
+                entry_fee_candidate = gross_cost * fee_rate
+                total_cost = gross_cost + entry_fee_candidate
+                if total_cost <= cash:
+                    qty = qty_candidate
+                    entry_price = fill_open
+                    entry_date = fill_date
+                    entry_fee = entry_fee_candidate
+                    invested = total_cost
+                    cash -= total_cost
+
+        close_price = float(fill_row["Close"]) if pd.notna(fill_row["Close"]) else fill_open
+        equity_points.append((fill_date, cash + (qty * close_price if qty else 0)))
+
+    if len(df):
+        last_date = df.index[-1]
+        last_close = float(df.iloc[-1]["Close"])
+        ending_equity = cash + (qty * last_close if qty else 0)
+    else:
+        last_date = None
+        ending_equity = cash
+
+    trades_df = pd.DataFrame(trades)
+    net_pnl = ending_equity - initial_capital
+    return_pct = (net_pnl / initial_capital) * 100 if initial_capital else 0
+
+    if equity_points:
+        eq = pd.Series(
+            [x[1] for x in equity_points],
+            index=[x[0] for x in equity_points],
+            dtype=float
+        )
+        running_peak = eq.cummax()
+        drawdown = (eq / running_peak - 1) * 100
+        max_dd = float(drawdown.min())
+    else:
+        max_dd = 0.0
+
+    if not trades_df.empty:
+        wins = trades_df.loc[trades_df["Net P&L ₹"] > 0, "Net P&L ₹"].sum()
+        losses = abs(trades_df.loc[trades_df["Net P&L ₹"] < 0, "Net P&L ₹"].sum())
+        profit_factor = float(wins / losses) if losses > 0 else (float("inf") if wins > 0 else 0.0)
+        win_rate = float((trades_df["Net P&L ₹"] > 0).mean() * 100)
+    else:
+        profit_factor = 0.0
+        win_rate = np.nan
+
+    open_position = qty > 0
+    open_position_value = qty * last_close if open_position else 0.0
+    open_unrealised = (last_close - entry_price) * qty - entry_fee if open_position else 0.0
+
+    metrics = {
+        "status": "OK",
+        "initial_capital": float(initial_capital),
+        "ending_equity": float(ending_equity),
+        "net_pnl": float(net_pnl),
+        "return_pct": float(return_pct),
+        "closed_trades": int(len(trades_df)),
+        "win_rate": win_rate,
+        "profit_factor": profit_factor,
+        "max_drawdown_pct": max_dd,
+        "open_position": open_position,
+        "open_qty": int(qty),
+        "open_value": float(open_position_value),
+        "open_unrealised": float(open_unrealised),
+        "last_date": last_date,
+    }
+    return trades_df, metrics
+
+# Sidebar settings
 st.sidebar.header("Research Settings")
 period = st.sidebar.selectbox("Historical period", ["1y", "2y", "5y", "10y"], index=3)
 selected_stock = st.sidebar.selectbox("Select stock", list(STOCKS.keys()))
 if st.sidebar.button("REFRESH MARKET DATA"):
     st.cache_data.clear()
 
+st.sidebar.divider()
+st.sidebar.subheader("Paper Simulation Settings")
+paper_capital = st.sidebar.number_input("Virtual capital per stock ₹", min_value=10000, max_value=10000000, value=100000, step=10000)
+allocation_pct = st.sidebar.slider("Maximum allocation per position %", min_value=5, max_value=100, value=20, step=5)
+fee_bps = st.sidebar.number_input("Estimated cost per side (basis points)", min_value=0, max_value=100, value=10, step=1)
+
 @st.cache_data(ttl=1800)
 def load_universe(period):
     result, errors = {}, {}
     for stock, symbol in STOCKS.items():
         try:
-            data = load_data(symbol, period)
-            if not data.empty:
-                result[stock] = data
+            frame = load_data(symbol, period)
+            if not frame.empty:
+                result[stock] = frame
             else:
                 errors[stock] = "Data unavailable"
         except Exception as exc:
@@ -93,22 +272,20 @@ if not universe:
 
 st.success(f"Successfully loaded {len(universe)} of {len(STOCKS)} stocks.")
 
-# Automated multi-stock research scanner
+# Scanner
 st.header("1. Seven-Stock Research Scanner")
-st.caption("Automated condition audit. This classifies indicator alignment only; it does not issue trading instructions.")
-
+st.caption("Indicator alignment snapshot. It is not a live trade instruction.")
 scanner_rows = []
-for stock, data in universe.items():
-    if len(data) < 205:
+for stock, frame in universe.items():
+    if len(frame) < 205:
         scanner_rows.append({
-            "Stock": stock, "Latest Date": data.index[-1].date(),
-            "Research State": "Insufficient history",
-            "Trend Checks": "—", "Momentum": "—", "Volume": "—",
-            "Conditions Met": "—", "Data Status": "Need 205+ sessions"
+            "Stock": stock, "Latest Date": frame.index[-1].date(),
+            "Research State": "Insufficient history", "Trend Checks": "—",
+            "Momentum": "—", "Volume": "—", "Conditions Met": "—",
+            "Data Status": "Need 205+ sessions"
         })
         continue
-
-    row = data.iloc[-1]
+    row = frame.iloc[-1]
     checks = {
         "Close > EMA200": pd.notna(row["EMA200"]) and row["Close"] > row["EMA200"],
         "EMA50 > EMA200": pd.notna(row["EMA50"]) and row["EMA50"] > row["EMA200"],
@@ -123,7 +300,6 @@ for stock, data in universe.items():
     momentum_ok = bool(checks["RSI 48–68"])
     volume_ok = bool(checks["Volume ratio ≥ 0.70"])
     total = sum(bool(v) for v in checks.values())
-
     if trend_count == 4 and momentum_ok and volume_ok:
         state = "All research conditions aligned"
     elif trend_count >= 3:
@@ -132,55 +308,112 @@ for stock, data in universe.items():
         state = "Mixed conditions"
     else:
         state = "Trend conditions weak"
-
     scanner_rows.append({
-        "Stock": stock,
-        "Latest Date": data.index[-1].date(),
-        "Close ₹": round(float(row["Close"]), 2),
-        "Research State": state,
+        "Stock": stock, "Latest Date": frame.index[-1].date(),
+        "Close ₹": round(float(row["Close"]), 2), "Research State": state,
         "Trend Checks": f"{trend_count}/4",
         "Momentum": "Pass" if momentum_ok else "Not met",
         "Volume": "Pass" if volume_ok else "Not met",
-        "Conditions Met": f"{total}/6",
-        "Data Status": "OK"
+        "Conditions Met": f"{total}/6", "Data Status": "OK"
     })
-
 scanner_df = pd.DataFrame(scanner_rows)
 st.dataframe(scanner_df, use_container_width=True, hide_index=True)
+st.download_button("Download Research Scanner CSV",
+                   scanner_df.to_csv(index=False).encode("utf-8-sig"),
+                   file_name="KJ_research_scanner.csv", mime="text/csv")
+with st.expander("Scanner rule definitions"):
+    st.write("Trend: Close above EMA200, EMA50 above EMA200, EMA20 above EMA50, and EMA50 rising over five sessions.")
+    st.write("Momentum: RSI 48–68. Volume: current volume at least 0.70 times its 20-session average.")
+
+# Historical paper simulation
+st.divider()
+st.header("2. Historical Paper Simulation")
+st.warning(
+    "Historical simulation only. Each stock is tested as a separate virtual account. "
+    "It does not place orders or predict future returns. Results depend on data quality, "
+    "the stated assumptions and the selected historical period."
+)
+st.markdown(
+    "**Entry simulation:** all four trend conditions, RSI 48–68 and volume ratio ≥ 0.70 "
+    "must be true at a completed daily close. The hypothetical entry is next session's open. "
+    "**Exit simulation:** close below EMA50 OR EMA20 below EMA50 at a completed close; "
+    "hypothetical exit is next session's open."
+)
+st.markdown(
+    "**Costs:** the selected fee estimate is charged on both entry and exit. "
+    "No taxes, slippage, market impact or corporate-action-specific adjustments beyond "
+    "Yahoo Finance adjusted prices are modelled."
+)
+
+summary_rows = []
+trade_records = []
+equity_metrics = {}
+for stock, frame in universe.items():
+    trades, metrics = run_paper_simulation(
+        frame, float(paper_capital), int(allocation_pct), int(fee_bps)
+    )
+    equity_metrics[stock] = metrics
+    summary_rows.append({
+        "Stock": stock,
+        "Initial Virtual Capital ₹": round(metrics["initial_capital"], 2),
+        "Ending Equity ₹": round(metrics["ending_equity"], 2),
+        "Net P&L ₹": round(metrics["net_pnl"], 2),
+        "Return %": round(metrics["return_pct"], 2),
+        "Closed Trades": metrics["closed_trades"],
+        "Win Rate %": round(metrics["win_rate"], 2) if pd.notna(metrics["win_rate"]) else "—",
+        "Profit Factor": round(metrics["profit_factor"], 2) if np.isfinite(metrics["profit_factor"]) else "∞",
+        "Max Drawdown %": round(metrics["max_drawdown_pct"], 2),
+        "Open Position": "Yes" if metrics["open_position"] else "No",
+        "Status": metrics["status"],
+    })
+    if not trades.empty:
+        trades.insert(0, "Stock", stock)
+        trade_records.append(trades)
+
+summary_df = pd.DataFrame(summary_rows)
+st.subheader("Per-stock results")
+st.caption(f"Each stock has its own independent virtual account of ₹{paper_capital:,.0f}; do not add the seven account returns as if they were one shared portfolio.")
+st.dataframe(summary_df, use_container_width=True, hide_index=True)
+
+total_initial = summary_df["Initial Virtual Capital ₹"].sum() if not summary_df.empty else 0
+total_ending = summary_df["Ending Equity ₹"].sum() if not summary_df.empty else 0
+total_net = total_ending - total_initial
+avg_return = summary_df["Return %"].mean() if not summary_df.empty else 0
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Combined Independent Capital", f"₹{total_initial:,.0f}")
+m2.metric("Combined Ending Equity", f"₹{total_ending:,.0f}")
+m3.metric("Combined Net P&L", f"₹{total_net:,.0f}")
+m4.metric("Average Stock Return", f"{avg_return:.2f}%")
+
+if trade_records:
+    all_trades = pd.concat(trade_records, ignore_index=True)
+else:
+    all_trades = pd.DataFrame(columns=[
+        "Stock", "Entry Date", "Exit Date", "Entry Price ₹", "Exit Price ₹",
+        "Quantity", "Invested ₹", "Gross P&L ₹", "Entry Fee ₹", "Exit Fee ₹",
+        "Net P&L ₹", "Return %", "Holding Sessions", "Exit Reason"
+    ])
+
+st.subheader("Simulated transaction ledger")
+if all_trades.empty:
+    st.info("No completed simulated trades were generated for this period and rule set. This is a valid test result, not a software error.")
+else:
+    st.dataframe(all_trades, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download Paper Trade Ledger CSV",
+        all_trades.to_csv(index=False).encode("utf-8-sig"),
+        file_name="KJ_paper_trade_ledger.csv",
+        mime="text/csv"
+    )
+
 st.download_button(
-    "Download Research Scanner CSV",
-    scanner_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="KJ_research_scanner.csv",
+    "Download Paper Simulation Summary CSV",
+    summary_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="KJ_paper_simulation_summary.csv",
     mime="text/csv"
 )
-with st.expander("Scanner rule definitions"):
-    st.write("Trend checks: Close above EMA200, EMA50 above EMA200, EMA20 above EMA50, and EMA50 rising over five sessions.")
-    st.write("Momentum check: RSI between 48 and 68. Volume check: current volume at least 0.70 times its 20-session average.")
-    st.write("These states summarize historical indicator alignment only. They are not entry, exit, buy, or sell recommendations.")
 
-# Universe overview
-st.divider()
-st.header("2. Stock Universe Overview")
-overview = []
-for stock, data in universe.items():
-    if len(data) < 2:
-        continue
-    last, previous = data.iloc[-1], data.iloc[-2]
-    overview.append({
-        "Stock": stock, "Date": data.index[-1].date(),
-        "Close ₹": round(float(last["Close"]), 2),
-        "Daily Change %": round(float((last["Close"] / previous["Close"] - 1) * 100), 2),
-        "EMA20 ₹": round(float(last["EMA20"]), 2) if pd.notna(last["EMA20"]) else np.nan,
-        "EMA50 ₹": round(float(last["EMA50"]), 2) if pd.notna(last["EMA50"]) else np.nan,
-        "EMA200 ₹": round(float(last["EMA200"]), 2) if pd.notna(last["EMA200"]) else np.nan,
-        "RSI": round(float(last["RSI"]), 2) if pd.notna(last["RSI"]) else np.nan,
-        "ATR ₹": round(float(last["ATR"]), 2) if pd.notna(last["ATR"]) else np.nan,
-        "Volume Ratio": round(float(last["VolumeRatio"]), 2) if pd.notna(last["VolumeRatio"]) else np.nan,
-    })
-overview_df = pd.DataFrame(overview)
-st.dataframe(overview_df, use_container_width=True, hide_index=True)
-
-# Individual stock research
+# Selected stock charts and audit
 st.divider()
 st.header("3. Individual Stock Analysis")
 data = universe.get(selected_stock)
@@ -188,33 +421,29 @@ if data is None:
     st.warning("Selected stock data unavailable.")
     st.stop()
 last = data.iloc[-1]
-
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Latest Close", f"₹{last['Close']:.2f}")
 c2.metric("RSI", f"{last['RSI']:.2f}" if pd.notna(last["RSI"]) else "N/A")
 c3.metric("ATR", f"₹{last['ATR']:.2f}" if pd.notna(last["ATR"]) else "N/A")
 c4.metric("Volume Ratio", f"{last['VolumeRatio']:.2f}" if pd.notna(last["VolumeRatio"]) else "N/A")
 
-st.subheader("Price and Moving Averages")
 fig = go.Figure()
 fig.add_trace(go.Candlestick(
     x=data.index, open=data["Open"], high=data["High"],
     low=data["Low"], close=data["Close"], name="Daily Price"
 ))
-for column in ["EMA20", "EMA50", "EMA200"]:
-    fig.add_trace(go.Scatter(x=data.index, y=data[column], mode="lines", name=column))
-fig.update_layout(height=550, xaxis_rangeslider_visible=False, yaxis_title="Price ₹")
+for col in ["EMA20", "EMA50", "EMA200"]:
+    fig.add_trace(go.Scatter(x=data.index, y=data[col], mode="lines", name=col))
+fig.update_layout(height=520, xaxis_rangeslider_visible=False, yaxis_title="Price ₹")
 st.plotly_chart(fig, use_container_width=True)
 
-st.subheader("RSI History")
 rsi_fig = go.Figure()
 rsi_fig.add_trace(go.Scatter(x=data.index, y=data["RSI"], name="RSI"))
 rsi_fig.add_hline(y=70, line_dash="dash")
 rsi_fig.add_hline(y=30, line_dash="dash")
-rsi_fig.update_layout(height=280)
+rsi_fig.update_layout(height=260)
 st.plotly_chart(rsi_fig, use_container_width=True)
 
-# Current condition audit
 st.header("4. Current Indicator Condition Audit")
 conditions = {
     "Close above EMA200": bool(last["Above_EMA200"]) if pd.notna(last["Above_EMA200"]) else False,
@@ -230,7 +459,6 @@ audit = pd.DataFrame([
 ])
 st.dataframe(audit, use_container_width=True, hide_index=True)
 
-# Historical indicator audit
 st.header("5. Historical Indicator Audit")
 audit_columns = [
     "Open", "High", "Low", "Close", "Volume", "EMA20", "EMA50",
@@ -241,7 +469,6 @@ audit_history = data[audit_columns].copy()
 audit_history.index.name = "Date"
 st.dataframe(audit_history.tail(100), use_container_width=True)
 
-# Data quality
 st.header("6. Data Quality")
 quality = []
 for stock, frame in universe.items():
@@ -254,7 +481,6 @@ for stock, frame in universe.items():
     })
 st.dataframe(pd.DataFrame(quality), use_container_width=True, hide_index=True)
 
-# Downloads
 st.header("7. Download Research Data")
 st.download_button(
     "Download Selected Stock Audit CSV",
@@ -264,8 +490,8 @@ st.download_button(
 )
 st.download_button(
     "Download Universe Overview CSV",
-    overview_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="KJ_11_26_universe_overview.csv",
+    scanner_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="KJ_11_27_scanner_overview.csv",
     mime="text/csv", use_container_width=True
 )
 
@@ -274,7 +500,6 @@ for stock, error in errors.items():
 
 st.divider()
 st.caption(
-    "KJ AI Trader 11.26 | Historical market-data research. "
-    "Indicator classifications describe historical price behaviour only "
-    "and are not personalized trading recommendations."
+    "KJ AI Trader 11.27 | Educational historical simulation only. "
+    "No broker connection, no live orders and no personalized trading recommendations."
 )
