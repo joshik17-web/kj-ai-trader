@@ -4,8 +4,8 @@ import numpy as np
 import yfinance as yf
 import plotly.graph_objects as go
 
-st.set_page_config(page_title="KJ AI Trader 11.28", page_icon="📈", layout="wide")
-st.title("KJ AI Trader 11.28")
+st.set_page_config(page_title="KJ AI Trader 11.29", page_icon="📈", layout="wide")
+st.title("KJ AI Trader 11.29")
 st.caption("Seven-Stock Research Scanner | Historical Paper Simulation | Audit")
 
 STOCKS = {
@@ -65,6 +65,128 @@ def calculate_indicators(df):
     d["EMA50_Above_EMA200"] = d["EMA50"] > d["EMA200"]
     d["EMA20_Above_EMA50"] = d["EMA20"] > d["EMA50"]
     return d.replace([np.inf, -np.inf], np.nan)
+
+
+def build_trade_quality_report(all_trades):
+    """Create auditable trade-quality statistics from the closed-trade ledger."""
+    if all_trades.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    trades = all_trades.copy()
+    trades["Entry Date"] = pd.to_datetime(trades["Entry Date"], errors="coerce")
+    trades["Exit Date"] = pd.to_datetime(trades["Exit Date"], errors="coerce")
+    trades["Net P&L ₹"] = pd.to_numeric(trades["Net P&L ₹"], errors="coerce")
+    trades["Holding Sessions"] = pd.to_numeric(trades["Holding Sessions"], errors="coerce")
+    trades = trades.dropna(subset=["Net P&L ₹"]).sort_values(["Stock", "Entry Date", "Exit Date"])
+
+    quality_rows = []
+    concentration_rows = []
+    reentry_rows = []
+
+    for stock, group in trades.groupby("Stock"):
+        pnl = group["Net P&L ₹"]
+        wins = pnl[pnl > 0]
+        losses = pnl[pnl < 0]
+        gross_wins = float(wins.sum())
+        gross_losses = float(abs(losses.sum()))
+        avg_win = float(wins.mean()) if len(wins) else np.nan
+        avg_loss_abs = float(abs(losses.mean())) if len(losses) else np.nan
+        payoff = avg_win / avg_loss_abs if avg_loss_abs and np.isfinite(avg_loss_abs) else np.nan
+
+        flags = (pnl < 0).tolist()
+        streak = max_streak = 0
+        for is_loss in flags:
+            streak = streak + 1 if is_loss else 0
+            max_streak = max(max_streak, streak)
+
+        top3 = wins.nlargest(3)
+        top3_sum = float(top3.sum())
+        total_net = float(pnl.sum())
+        net_without_top3 = total_net - top3_sum
+        winner_concentration = (top3_sum / gross_wins * 100) if gross_wins > 0 else np.nan
+
+        quality_rows.append({
+            "Stock": stock,
+            "Closed Trades": int(len(group)),
+            "Winning Trades": int((pnl > 0).sum()),
+            "Losing Trades": int((pnl < 0).sum()),
+            "Breakeven Trades": int((pnl == 0).sum()),
+            "Average Winner ₹": round(avg_win, 2) if np.isfinite(avg_win) else "—",
+            "Average Loser ₹": round(-avg_loss_abs, 2) if np.isfinite(avg_loss_abs) else "—",
+            "Winner / Loser Size": round(payoff, 2) if np.isfinite(payoff) else "—",
+            "Net Expectancy / Trade ₹": round(float(pnl.mean()), 2),
+            "Max Losing Streak": int(max_streak),
+            "Average Holding Sessions": round(float(group["Holding Sessions"].mean()), 1),
+            "Median Holding Sessions": round(float(group["Holding Sessions"].median()), 1),
+        })
+
+        concentration_rows.append({
+            "Stock": stock,
+            "Total Net P&L ₹": round(total_net, 2),
+            "Top 3 Winners Total ₹": round(top3_sum, 2),
+            "Top 3 Share of Gross Wins %": round(winner_concentration, 1) if np.isfinite(winner_concentration) else "—",
+            "Net P&L Excluding Top 3 Winners ₹": round(net_without_top3, 2),
+            "Profit Factor Excluding Top 3 Winners": (
+                round(max(0.0, gross_wins - top3_sum) / gross_losses, 2)
+                if gross_losses > 0 else "—"
+            ),
+        })
+
+        dates = group.sort_values("Entry Date").reset_index(drop=True)
+        for idx in range(1, len(dates)):
+            previous_exit = dates.loc[idx - 1, "Exit Date"]
+            next_entry = dates.loc[idx, "Entry Date"]
+            if pd.notna(previous_exit) and pd.notna(next_entry):
+                calendar_gap = (next_entry - previous_exit).days
+                reentry_rows.append({
+                    "Stock": stock,
+                    "Previous Exit": previous_exit.date(),
+                    "Next Entry": next_entry.date(),
+                    "Calendar Days Between": int(calendar_gap),
+                    "Previous Trade P&L ₹": round(float(dates.loc[idx - 1, "Net P&L ₹"]), 2),
+                    "Next Trade P&L ₹": round(float(dates.loc[idx, "Net P&L ₹"]), 2),
+                    "Re-entry Within 5 Calendar Days": "Yes" if 0 <= calendar_gap <= 5 else "No",
+                })
+
+    return (
+        pd.DataFrame(quality_rows),
+        pd.DataFrame(concentration_rows),
+        pd.DataFrame(reentry_rows),
+    )
+
+
+def build_data_quality_report(universe):
+    """Flag impossible prices, OHLC inconsistencies, duplicate and future dates."""
+    rows = []
+    today = pd.Timestamp.today().normalize()
+    for stock, frame in universe.items():
+        d = frame.copy()
+        duplicate_dates = int(d.index.duplicated(keep=False).sum())
+        future_rows = int((pd.to_datetime(d.index).normalize() > today).sum())
+        invalid_price_rows = int(
+            ((d[["Open", "High", "Low", "Close"]] <= 0).any(axis=1)).sum()
+        )
+        bad_ohlc = int((
+            (d["High"] < d[["Open", "Close", "Low"]].max(axis=1)) |
+            (d["Low"] > d[["Open", "Close", "High"]].min(axis=1))
+        ).sum())
+        missing_volume = int(d["Volume"].isna().sum())
+        rows.append({
+            "Stock": stock,
+            "Rows": len(d),
+            "First Date": d.index.min().date(),
+            "Last Date": d.index.max().date(),
+            "Future-dated Rows": future_rows,
+            "Duplicate-date Rows": duplicate_dates,
+            "Invalid/non-positive Price Rows": invalid_price_rows,
+            "OHLC Inconsistency Rows": bad_ohlc,
+            "Missing Volume Rows": missing_volume,
+            "Quality Status": (
+                "Review" if future_rows or duplicate_dates or invalid_price_rows or bad_ohlc
+                else "OK"
+            ),
+        })
+    return pd.DataFrame(rows)
 
 def run_paper_simulation(data, initial_capital, allocation_pct, fee_bps):
     """
@@ -480,7 +602,7 @@ st.dataframe(diagnostic_df, use_container_width=True, hide_index=True)
 st.download_button(
     "Download Performance Diagnostics CSV",
     diagnostic_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="KJ_11_28_performance_diagnostics.csv",
+    file_name="KJ_11_29_performance_diagnostics.csv",
     mime="text/csv"
 )
 
@@ -494,8 +616,105 @@ else:
     st.download_button(
         "Download Annual Performance CSV",
         annual_df.to_csv(index=False).encode("utf-8-sig"),
-        file_name="KJ_11_28_annual_performance.csv",
+        file_name="KJ_11_29_annual_performance.csv",
         mime="text/csv"
+    )
+
+
+# 11.29 trade quality and robustness diagnostics
+st.divider()
+st.header("4. Trade Quality & Robustness Diagnostics")
+st.caption(
+    "These are descriptive checks on the historical simulated ledger. "
+    "They do not optimize or change the entry/exit rules."
+)
+
+quality_df, concentration_df, reentry_df = build_trade_quality_report(all_trades)
+
+if quality_df.empty:
+    st.info("Trade-quality diagnostics need at least one closed simulated trade.")
+else:
+    st.subheader("Trade quality by stock")
+    st.dataframe(quality_df, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download Trade Quality CSV",
+        quality_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="KJ_11_29_trade_quality.csv",
+        mime="text/csv"
+    )
+
+    st.subheader("Profit concentration test")
+    st.caption(
+        "Shows how results change after excluding each stock's three largest winning trades. "
+        "This is a sensitivity check, not a revised strategy result."
+    )
+    st.dataframe(concentration_df, use_container_width=True, hide_index=True)
+    st.download_button(
+        "Download Profit Concentration CSV",
+        concentration_df.to_csv(index=False).encode("utf-8-sig"),
+        file_name="KJ_11_29_profit_concentration.csv",
+        mime="text/csv"
+    )
+
+    st.subheader("Re-entry timing audit")
+    if reentry_df.empty:
+        st.info("No consecutive closed trades available for re-entry timing analysis.")
+    else:
+        st.dataframe(reentry_df, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Download Re-entry Audit CSV",
+            reentry_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name="KJ_11_29_reentry_audit.csv",
+            mime="text/csv"
+        )
+
+st.subheader("Benchmark comparison — NIFTY 50")
+st.caption(
+    "Buy-and-hold reference for the same approximate visible history window. "
+    "It is a price-index comparison and does not include dividends or benchmark trading costs."
+)
+benchmark_rows = []
+try:
+    benchmark = yf.download(
+        "^NSEI", period=period, interval="1d",
+        auto_adjust=True, progress=False
+    )
+    if isinstance(benchmark.columns, pd.MultiIndex):
+        benchmark.columns = benchmark.columns.get_level_values(0)
+    if not benchmark.empty and "Close" in benchmark.columns:
+        benchmark_close = pd.to_numeric(benchmark["Close"], errors="coerce").dropna()
+        if len(benchmark_close) >= 2:
+            benchmark_return = (
+                float(benchmark_close.iloc[-1]) / float(benchmark_close.iloc[0]) - 1
+            ) * 100
+            benchmark_rows.append({
+                "Benchmark": "NIFTY 50",
+                "Start Date": benchmark_close.index[0].date(),
+                "End Date": benchmark_close.index[-1].date(),
+                "Start Value": round(float(benchmark_close.iloc[0]), 2),
+                "End Value": round(float(benchmark_close.iloc[-1]), 2),
+                "Buy & Hold Return %": round(benchmark_return, 2),
+            })
+    if benchmark_rows:
+        st.dataframe(pd.DataFrame(benchmark_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("NIFTY 50 benchmark data was unavailable for this run.")
+except Exception as exc:
+    st.info(f"NIFTY 50 benchmark unavailable: {str(exc)[:120]}")
+
+st.subheader("Historical data integrity checks")
+data_quality_df = build_data_quality_report(universe)
+st.dataframe(data_quality_df, use_container_width=True, hide_index=True)
+st.download_button(
+    "Download Data Integrity Report CSV",
+    data_quality_df.to_csv(index=False).encode("utf-8-sig"),
+    file_name="KJ_11_29_data_integrity.csv",
+    mime="text/csv"
+)
+if (data_quality_df["Quality Status"] == "Review").any():
+    st.warning(
+        "One or more datasets contain future-dated, duplicate, invalid-price or inconsistent OHLC rows. "
+        "Review these before interpreting the backtest."
     )
 
 st.download_button(
@@ -507,7 +726,7 @@ st.download_button(
 
 # Selected stock charts and audit
 st.divider()
-st.header("4. Individual Stock Analysis")
+st.header("5. Individual Stock Analysis")
 data = universe.get(selected_stock)
 if data is None:
     st.warning("Selected stock data unavailable.")
@@ -536,7 +755,7 @@ rsi_fig.add_hline(y=30, line_dash="dash")
 rsi_fig.update_layout(height=260)
 st.plotly_chart(rsi_fig, use_container_width=True)
 
-st.header("5. Current Indicator Condition Audit")
+st.header("6. Current Indicator Condition Audit")
 conditions = {
     "Close above EMA200": bool(last["Above_EMA200"]) if pd.notna(last["Above_EMA200"]) else False,
     "EMA50 above EMA200": bool(last["EMA50_Above_EMA200"]) if pd.notna(last["EMA50_Above_EMA200"]) else False,
@@ -551,7 +770,7 @@ audit = pd.DataFrame([
 ])
 st.dataframe(audit, use_container_width=True, hide_index=True)
 
-st.header("6. Historical Indicator Audit")
+st.header("7. Historical Indicator Audit")
 audit_columns = [
     "Open", "High", "Low", "Close", "Volume", "EMA20", "EMA50",
     "EMA200", "RSI", "ATR", "VolumeRatio", "Above_EMA200",
@@ -561,7 +780,7 @@ audit_history = data[audit_columns].copy()
 audit_history.index.name = "Date"
 st.dataframe(audit_history.tail(100), use_container_width=True)
 
-st.header("7. Data Quality")
+st.header("8. Data Quality")
 quality = []
 for stock, frame in universe.items():
     quality.append({
@@ -573,7 +792,7 @@ for stock, frame in universe.items():
     })
 st.dataframe(pd.DataFrame(quality), use_container_width=True, hide_index=True)
 
-st.header("8. Download Research Data")
+st.header("9. Download Research Data")
 st.download_button(
     "Download Selected Stock Audit CSV",
     audit_history.to_csv().encode("utf-8-sig"),
@@ -592,6 +811,6 @@ for stock, error in errors.items():
 
 st.divider()
 st.caption(
-    "KJ AI Trader 11.28 | Educational historical simulation only. "
+    "KJ AI Trader 11.29 | Educational historical simulation only. "
     "No broker connection, no live orders and no personalized trading recommendations."
 )
