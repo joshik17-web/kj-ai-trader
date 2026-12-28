@@ -102,7 +102,7 @@ def load_stock(symbol, selected_period):
     if len(raw) < 230:
         return pd.DataFrame()
     data = add_indicators(raw)
-    cutoff = data.index.max() - pd.DateOffset(years=int(selected_period[0]))
+    cutoff = data.index.max() - pd.DateOffset(years=int(selected_period[:-1]))
     return data.loc[data.index >= cutoff].copy()
 
 
@@ -146,8 +146,8 @@ def backtest_stock(stock, d, strategy, factor_mode, capital, risk_pct,
     if d.empty or len(d) < 3:
         return []
     buy, sell = signal_series(d, strategy, factor_mode)
-    fee = cost_bps / 10000.0
-    cash = float(capital)
+    fee = safe_num(cost_bps) / 10000.0
+    cash = safe_num(capital)
     pos = None
     trades = []
 
@@ -159,14 +159,19 @@ def backtest_stock(stock, d, strategy, factor_mode, capital, risk_pct,
         # Exit decisions use the previous completed bar; simulated fill is today's open.
         if pos is not None:
             exit_reason = None
+            exit_price = None
+            op = safe_num(row["Open"])
             if bool(sell.iloc[i - 1]):
+                # Signal was confirmed on the previous completed bar;
+                # simulate the exit at today's open.
                 exit_reason = "NEXT-OPEN SIGNAL EXIT"
+                exit_price = op
             else:
                 if strategy == "HYBRID":
-                    pos["high_close"] = max(pos["high_close"], float(prev["Close"]))
+                    pos["high_close"] = max(pos["high_close"], safe_num(prev["Close"]))
                     pos["stop"] = max(pos["stop"], pos["high_close"] - 3 * safe_num(prev["ATR"]))
-                op, lo = float(row["Open"]), float(row["Low"])
-                hi = float(row["High"])
+                lo = safe_num(row["Low"])
+                hi = safe_num(row["High"])
                 if op <= pos["stop"]:
                     exit_price, exit_reason = op, "STOP GAP"
                 elif lo <= pos["stop"]:
@@ -175,26 +180,23 @@ def backtest_stock(stock, d, strategy, factor_mode, capital, risk_pct,
                     exit_price, exit_reason = op, "TARGET GAP"
                 elif strategy != "HYBRID" and hi >= pos["target"]:
                     exit_price, exit_reason = pos["target"], "ATR TARGET"
-                else:
-                    exit_price = None
-                if exit_reason and exit_reason != "NEXT-OPEN SIGNAL EXIT":
-                    pass
-                elif exit_reason == "NEXT-OPEN SIGNAL EXIT":
-                    exit_price = op
-            if exit_reason:
-                qty = pos["qty"]
-                exit_fee = qty * exit_price * fee
+            if exit_reason and exit_price is not None:
+                qty = int(safe_num(pos.get("qty"), 0))
+                exit_price = safe_num(exit_price, 0.0)
+                entry_price = safe_num(pos.get("entry"), 0.0)
+                entry_fee = safe_num(pos.get("entry_fee"), 0.0)
+                exit_fee = float(qty) * float(exit_price) * float(fee)
                 cash += qty * exit_price - exit_fee
-                gross = (exit_price - pos["entry"]) * qty
-                net = gross - pos["entry_fee"] - exit_fee
+                gross = (exit_price - entry_price) * qty
+                net = gross - entry_fee - exit_fee
                 trades.append({
                     "Stock": stock, "Strategy": strategy, "Factor Test": factor_mode,
                     "Entry Date": pos["entry_date"], "Exit Date": date,
-                    "Entry Price ₹": pos["entry"], "Exit Price ₹": exit_price,
+                    "Entry Price ₹": entry_price, "Exit Price ₹": exit_price,
                     "Quantity": qty, "Gross P&L ₹": gross,
-                    "Total Fees ₹": pos["entry_fee"] + exit_fee,
+                    "Total Fees ₹": entry_fee + exit_fee,
                     "Net P&L ₹": net,
-                    "Return %": net / max(pos["entry"] * qty, 1) * 100,
+                    "Return %": net / max(entry_price * qty, 1) * 100,
                     "Exit Reason": exit_reason
                 })
                 pos = None
@@ -225,20 +227,22 @@ def backtest_stock(stock, d, strategy, factor_mode, capital, risk_pct,
 
     if pos is not None:
         last_date = d.index[-1]
-        last_close = float(d["Close"].iloc[-1])
-        qty = pos["qty"]
-        exit_fee = qty * last_close * fee
+        last_close = safe_num(d["Close"].iloc[-1], 0.0)
+        qty = int(safe_num(pos.get("qty"), 0))
+        entry_price = safe_num(pos.get("entry"), 0.0)
+        entry_fee = safe_num(pos.get("entry_fee"), 0.0)
+        exit_fee = float(qty) * float(last_close) * float(fee)
         cash += qty * last_close - exit_fee
-        gross = (last_close - pos["entry"]) * qty
-        net = gross - pos["entry_fee"] - exit_fee
+        gross = (last_close - entry_price) * qty
+        net = gross - entry_fee - exit_fee
         trades.append({
             "Stock": stock, "Strategy": strategy, "Factor Test": factor_mode,
             "Entry Date": pos["entry_date"], "Exit Date": last_date,
-            "Entry Price ₹": pos["entry"], "Exit Price ₹": last_close,
+            "Entry Price ₹": entry_price, "Exit Price ₹": last_close,
             "Quantity": qty, "Gross P&L ₹": gross,
-            "Total Fees ₹": pos["entry_fee"] + exit_fee,
+            "Total Fees ₹": entry_fee + exit_fee,
             "Net P&L ₹": net,
-            "Return %": net / max(pos["entry"] * qty, 1) * 100,
+            "Return %": net / max(entry_price * qty, 1) * 100,
             "Exit Reason": "END OF DATA"
         })
     return trades
