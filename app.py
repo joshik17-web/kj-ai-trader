@@ -8,12 +8,12 @@ import math
 from io import StringIO
 
 st.set_page_config(
-    page_title="KJ AI Trader Fibonacci V10",
+    page_title="KJ AI Trader Fibonacci V11",
     layout="wide"
 )
 
 # ==============================
-# V10 SETTINGS
+# V11 SETTINGS
 # ==============================
 
 CAPITAL = 100000.0
@@ -25,10 +25,11 @@ COST = 0.001
 START = "2026-09-28"
 END = "2026-12-29"
 
-st.title("KJ AI Trader Fibonacci V10")
+st.title("KJ AI Trader Fibonacci V11")
 st.caption(
-    "Historical paper backtest | Fib 78.6% entry | "
-    "₹1,000 maximum initial risk | Full exit at Target 1"
+    "Historical paper backtest | Fib 78.6% only | "
+    "No EMA filter | ₹1,000 maximum initial risk | "
+    "Full exit at Target 1"
 )
 
 # ==============================
@@ -42,9 +43,7 @@ def get_stocks():
         "EQUITY_L.csv"
     )
 
-    headers = {
-        "User-Agent": "Mozilla/5.0"
-    }
+    headers = {"User-Agent": "Mozilla/5.0"}
 
     response = requests.get(
         url,
@@ -70,6 +69,7 @@ def get_stocks():
 
 # ==============================
 # HISTORICAL DATA
+# EMA9 AND EMA21 REMOVED
 # ==============================
 
 @st.cache_data(ttl=1800)
@@ -95,17 +95,9 @@ def get_data(symbol, start, end):
             df.columns = df.columns.get_level_values(0)
 
         df = df.loc[:, ~df.columns.duplicated()]
-        df = df.dropna(subset=["Open", "High", "Low", "Close"])
-
-        df["EMA9"] = df["Close"].ewm(
-            span=9,
-            adjust=False
-        ).mean()
-
-        df["EMA21"] = df["Close"].ewm(
-            span=21,
-            adjust=False
-        ).mean()
+        df = df.dropna(
+            subset=["Open", "High", "Low", "Close"]
+        )
 
         return df
 
@@ -115,6 +107,7 @@ def get_data(symbol, start, end):
 
 # ==============================
 # FIBONACCI SETUP
+# ONLY 78.6% ENTRY
 # ==============================
 
 def get_setup(df, i):
@@ -132,12 +125,9 @@ def get_setup(df, i):
     if difference <= 0:
         return None
 
-    buy_786 = (
-        swing_high - difference * 0.786
-    )
+    buy_786 = swing_high - difference * 0.786
 
     target_1 = swing_high
-
     stop_loss = swing_low * 0.995
 
     if stop_loss >= buy_786:
@@ -169,6 +159,7 @@ def run_backtest(symbols):
     progress = st.progress(0)
     status = st.empty()
 
+    # Download data
     for count, symbol in enumerate(symbols):
 
         status.write(
@@ -190,14 +181,13 @@ def run_backtest(symbols):
             (count + 1) / max(len(symbols), 1)
         )
 
-    status.write("Running historical backtest...")
+    status.write("Running V11 historical backtest...")
 
     events = []
 
     for symbol, df in all_data.items():
 
         for i in range(25, len(df)):
-
             events.append((
                 df.index[i],
                 symbol,
@@ -206,6 +196,7 @@ def run_backtest(symbols):
 
     events.sort(key=lambda x: x[0])
 
+    # Process candles chronologically
     for timestamp, symbol, i in events:
 
         df = all_data[symbol]
@@ -213,6 +204,7 @@ def run_backtest(symbols):
 
         # ======================
         # EXISTING POSITION EXIT
+        # SL CHECKED FIRST
         # ======================
 
         if symbol in positions:
@@ -299,24 +291,20 @@ def run_backtest(symbols):
 
         # ======================
         # NEW POSITION ENTRY
+        # NO EMA FILTER
         # ======================
 
-        if symbol in positions:
-            pass
-
-        elif len(positions) < MAX_POSITIONS:
+        if (
+            symbol not in positions
+            and len(positions) < MAX_POSITIONS
+        ):
 
             setup = get_setup(df, i)
 
             if setup is None:
                 continue
 
-            if not (
-                float(row["EMA9"]) >
-                float(row["EMA21"])
-            ):
-                continue
-
+            # Only Fib 78.6% price touch required
             if float(row["Low"]) > setup["buy"]:
                 continue
 
@@ -384,10 +372,17 @@ def run_backtest(symbols):
 
         for stock, pos in positions.items():
 
+            stock_df = all_data[stock]
+
+            available = stock_df.loc[
+                stock_df.index <= timestamp
+            ]
+
+            if available.empty:
+                continue
+
             current_price = float(
-                all_data[stock].loc[
-                    timestamp, "Close"
-                ]
+                available["Close"].iloc[-1]
             )
 
             market_value += (
@@ -444,14 +439,12 @@ def run_backtest(symbols):
         if not open_df.empty else 0.0
     )
 
-    final_equity = (
-        cash
-        + sum(
-            float(all_data[s]["Close"].iloc[-1])
-            * p["qty"]
-            for s, p in positions.items()
-        )
+    final_market_value = sum(
+        float(all_data[s]["Close"].iloc[-1]) * p["qty"]
+        for s, p in positions.items()
     )
+
+    final_equity = cash + final_market_value
 
     gross_profit = (
         closed_df.loc[
@@ -496,7 +489,7 @@ def run_backtest(symbols):
         "Realised P&L": realised,
         "Unrealised P&L": unrealised,
         "Available Cash": cash,
-        "Market Value": final_equity - cash,
+        "Market Value": final_market_value,
         "Closed Records": len(closed_df),
         "Open Positions": len(open_df),
         "Winning Exits": (
@@ -525,6 +518,7 @@ def run_backtest(symbols):
 # ==============================
 
 try:
+
     stocks = get_stocks()
 
     st.write(
@@ -548,9 +542,9 @@ try:
     )
 
     if st.button(
-        "Run V10 Backtest",
+        "Run V11 Backtest",
         type="primary",
-        key="run_v10_backtest"
+        key="run_v11_backtest"
     ):
 
         if not selected:
@@ -566,19 +560,19 @@ try:
                 failed_df
             ) = run_backtest(selected)
 
-            st.session_state["v10_summary"] = summary
-            st.session_state["v10_closed"] = closed_df
-            st.session_state["v10_open"] = open_df
-            st.session_state["v10_equity"] = equity_df
-            st.session_state["v10_failed"] = failed_df
+            st.session_state["v11_summary"] = summary
+            st.session_state["v11_closed"] = closed_df
+            st.session_state["v11_open"] = open_df
+            st.session_state["v11_equity"] = equity_df
+            st.session_state["v11_failed"] = failed_df
 
-    if "v10_summary" in st.session_state:
+    if "v11_summary" in st.session_state:
 
-        summary = st.session_state["v10_summary"]
-        closed_df = st.session_state["v10_closed"]
-        open_df = st.session_state["v10_open"]
-        equity_df = st.session_state["v10_equity"]
-        failed_df = st.session_state["v10_failed"]
+        summary = st.session_state["v11_summary"]
+        closed_df = st.session_state["v11_closed"]
+        open_df = st.session_state["v11_open"]
+        equity_df = st.session_state["v11_equity"]
+        failed_df = st.session_state["v11_failed"]
 
         st.header("Portfolio Summary")
 
@@ -599,11 +593,13 @@ try:
             f"{summary['Net Portfolio Return %']:.2f}%"
         )
 
+        summary_df = pd.DataFrame(
+            list(summary.items()),
+            columns=["Metric", "Value"]
+        )
+
         st.dataframe(
-            pd.DataFrame(
-                list(summary.items()),
-                columns=["Metric", "Value"]
-            ),
+            summary_df,
             use_container_width=True
         )
 
@@ -613,12 +609,17 @@ try:
             use_container_width=True
         )
 
+        with st.expander("Copy Closed Trades Data"):
+            st.code(
+                closed_df.to_csv(index=False),
+                language="text"
+            )
+
         st.download_button(
             "Download Closed Trades CSV",
             data=closed_df.to_csv(index=False).encode("utf-8"),
-            file_name="closed_trades_v10.csv",
-            mime="text/csv",
-            key="download_closed_trades_v10"
+            file_name="closed_trades_v11.csv",
+            mime="text/csv"
         )
 
         st.subheader("Open Positions")
@@ -627,12 +628,17 @@ try:
             use_container_width=True
         )
 
+        with st.expander("Copy Open Positions Data"):
+            st.code(
+                open_df.to_csv(index=False),
+                language="text"
+            )
+
         st.download_button(
             "Download Open Positions CSV",
             data=open_df.to_csv(index=False).encode("utf-8"),
-            file_name="open_positions_v10.csv",
-            mime="text/csv",
-            key="download_open_positions_v10"
+            file_name="open_positions_v11.csv",
+            mime="text/csv"
         )
 
         st.subheader("Equity History")
@@ -641,12 +647,17 @@ try:
             use_container_width=True
         )
 
+        with st.expander("Copy Equity History Data"):
+            st.code(
+                equity_df.to_csv(index=False),
+                language="text"
+            )
+
         st.download_button(
             "Download Equity History CSV",
             data=equity_df.to_csv(index=False).encode("utf-8"),
-            file_name="equity_history_v10.csv",
-            mime="text/csv",
-            key="download_equity_history_v10"
+            file_name="equity_history_v11.csv",
+            mime="text/csv"
         )
 
         st.subheader("Failed Stocks")
@@ -658,9 +669,8 @@ try:
         st.download_button(
             "Download Failed Stocks CSV",
             data=failed_df.to_csv(index=False).encode("utf-8"),
-            file_name="failed_stocks_v10.csv",
-            mime="text/csv",
-            key="download_failed_stocks_v10"
+            file_name="failed_stocks_v11.csv",
+            mime="text/csv"
         )
 
 except Exception as e:
