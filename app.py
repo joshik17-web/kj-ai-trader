@@ -7,7 +7,7 @@ import math
 from io import StringIO
 
 st.set_page_config(
-    page_title="KJ AI Trader Fibonacci V5",
+    page_title="KJ AI Trader Fibonacci V6",
     layout="wide"
 )
 
@@ -16,15 +16,18 @@ TRADE_SIZE = 20000.0
 MAX_POSITIONS = 5
 COST = 0.001
 
+# Stop 0.5% below original swing low
+SL_BUFFER_PCT = 0.005
+
 START = "2026-10-01"
 END = "2026-11-01"
 
-st.title("KJ AI Trader | Fibonacci V5")
-st.caption("Optimized NSE Historical Paper Backtesting | October 2026")
+st.title("KJ AI Trader | Fibonacci V6")
+st.caption("Swing Low Stop Loss | NSE Historical Paper Backtesting")
 
 st.info(
     "EMA 9/21 | BUY 50%, 61.8%, 78.6% | "
-    "SL 80% | Targets 100%, 127.2%, 161.8%"
+    "SL below swing low | Targets 100%, 127.2%, 161.8%"
 )
 
 
@@ -162,14 +165,13 @@ def get_data(stocks):
 
 
 # =====================================
-# OPTIMIZED SIGNAL PREPARATION
+# SIGNAL PREPARATION
 # =====================================
 
 def prepare_signals(data):
 
     df = data.copy()
 
-    close = df["Close"].to_numpy(dtype=float)
     highs = df["High"].to_numpy(dtype=float)
     lows = df["Low"].to_numpy(dtype=float)
 
@@ -191,7 +193,9 @@ def prepare_signals(data):
     fib50 = np.full(n, np.nan)
     fib618 = np.full(n, np.nan)
     fib786 = np.full(n, np.nan)
-    fib80 = np.full(n, np.nan)
+
+    swing_low_arr = np.full(n, np.nan)
+    stop_loss = np.full(n, np.nan)
 
     target100 = np.full(n, np.nan)
     target127 = np.full(n, np.nan)
@@ -239,15 +243,19 @@ def prepare_signals(data):
 
                     setup_id += 1
 
+                    # SL below original swing low
+                    sl = swing_low * (1 - SL_BUFFER_PCT)
+
                     active = {
 
                         "id": setup_id,
 
+                        "swing_low": swing_low,
+                        "sl": sl,
+
                         "fib50": swing_high - distance * 0.50,
                         "fib618": swing_high - distance * 0.618,
                         "fib786": swing_high - distance * 0.786,
-
-                        "fib80": swing_high - distance * 0.80,
 
                         "target100": swing_high,
                         "target127": swing_low + distance * 1.272,
@@ -265,7 +273,9 @@ def prepare_signals(data):
         fib50[i] = active["fib50"]
         fib618[i] = active["fib618"]
         fib786[i] = active["fib786"]
-        fib80[i] = active["fib80"]
+
+        swing_low_arr[i] = active["swing_low"]
+        stop_loss[i] = active["sl"]
 
         target100[i] = active["target100"]
         target127[i] = active["target127"]
@@ -278,8 +288,6 @@ def prepare_signals(data):
         buy618[i] = lows[i] <= active["fib618"]
         buy786[i] = lows[i] <= active["fib786"]
 
-    # Assign complete arrays once instead of repeated df.iloc writes.
-
     df["EMA9"] = ema9
     df["EMA21"] = ema21
     df["Trend"] = trend
@@ -289,7 +297,9 @@ def prepare_signals(data):
     df["Fib50"] = fib50
     df["Fib618"] = fib618
     df["Fib786"] = fib786
-    df["Fib80"] = fib80
+
+    df["SwingLow"] = swing_low_arr
+    df["StopLoss"] = stop_loss
 
     df["Target100"] = target100
     df["Target127"] = target127
@@ -303,7 +313,7 @@ def prepare_signals(data):
 
 
 # =====================================
-# CLOSE TRADE LOT
+# CLOSE LOT
 # =====================================
 
 def close_lot(
@@ -342,8 +352,6 @@ def close_lot(
 
     cash += exit_value - exit_fee
 
-    # Store full precision. Round only in display.
-
     closed.append({
 
         "Stock": pos["symbol"],
@@ -374,7 +382,7 @@ def close_lot(
 
 
 # =====================================
-# OPTIMIZED PORTFOLIO BACKTEST
+# PORTFOLIO BACKTEST
 # =====================================
 
 def backtest(market):
@@ -386,10 +394,6 @@ def backtest(market):
     history = []
 
     frames = []
-
-    # ---------------------------------
-    # Prepare signals
-    # ---------------------------------
 
     prep_progress = st.progress(0)
     prep_status = st.empty()
@@ -410,7 +414,7 @@ def backtest(market):
             )
 
             prep_status.write(
-                f"Preparing signals: {count}/{total_stocks} stocks"
+                f"Preparing signals: {count}/{total_stocks}"
             )
 
     prep_progress.empty()
@@ -418,10 +422,6 @@ def backtest(market):
 
     if not frames:
         return None
-
-    # ---------------------------------
-    # Combine prepared market data
-    # ---------------------------------
 
     combined = pd.concat(
         frames,
@@ -440,10 +440,6 @@ def backtest(market):
 
     progress = st.progress(0)
     status = st.empty()
-
-    # ---------------------------------
-    # Main chronological loop
-    # ---------------------------------
 
     for time_no, (timestamp, group) in enumerate(grouped, 1):
 
@@ -467,9 +463,7 @@ def backtest(market):
 
             pos["last"] = float(row.Close)
 
-            # ---------------------------------
             # STOP LOSS
-            # ---------------------------------
 
             if float(row.Low) <= pos["sl"]:
 
@@ -487,16 +481,14 @@ def backtest(market):
                         lot["remaining"],
                         exit_price,
                         timestamp,
-                        "FIB 80% SL",
+                        "SWING LOW SL",
                         closed
                     )
 
                 del positions[symbol]
                 continue
 
-            # ---------------------------------
             # TARGET PARTIAL EXITS
-            # ---------------------------------
 
             targets = [
 
@@ -575,7 +567,7 @@ def backtest(market):
                 if len(positions) >= MAX_POSITIONS:
                     continue
 
-                if not np.isfinite(row.Fib80):
+                if not np.isfinite(row.StopLoss):
                     continue
 
                 pos = {
@@ -583,7 +575,8 @@ def backtest(market):
                     "symbol": symbol,
                     "setup": setup,
 
-                    "sl": float(row.Fib80),
+                    "swing_low": float(row.SwingLow),
+                    "sl": float(row.StopLoss),
 
                     "t100": float(row.Target100),
                     "t127": float(row.Target127),
@@ -597,7 +590,7 @@ def backtest(market):
 
                 }
 
-            # Avoid buying if SL has already been breached.
+            # Do not enter if stop has already been breached.
 
             if float(row.Low) <= pos["sl"]:
                 continue
@@ -660,7 +653,6 @@ def backtest(market):
                     "entry": entry,
 
                     "remaining": qty,
-
                     "fee_remaining": fee,
 
                     "target_qty": [
@@ -696,10 +688,8 @@ def backtest(market):
 
             market_value += qty * pos["last"]
 
-        estimated_exit_fee = market_value * COST
-
         equity = (
-            cash + market_value - estimated_exit_fee
+            cash + market_value - market_value * COST
         )
 
         history.append({
@@ -710,8 +700,6 @@ def backtest(market):
             "Equity": equity
 
         })
-
-        # Update progress every few timestamps.
 
         update_every = max(
             1,
@@ -728,7 +716,7 @@ def backtest(market):
             )
 
             status.write(
-                f"Backtesting candles: {time_no}/{total_times} | "
+                f"Backtesting: {time_no}/{total_times} candles | "
                 f"Open positions: {len(positions)} | "
                 f"Closed records: {len(closed)}"
             )
@@ -765,10 +753,7 @@ def backtest(market):
         exit_fee = value * COST
 
         unrealised = (
-            value
-            - invested
-            - entry_fees
-            - exit_fee
+            value - invested - entry_fees - exit_fee
         )
 
         open_rows.append({
@@ -783,12 +768,11 @@ def backtest(market):
             "Quantity": qty,
 
             "Average Entry": invested / qty,
-
             "Last Price": last,
-
             "Market Value": value,
 
-            "SL 80%": pos["sl"],
+            "Swing Low": pos["swing_low"],
+            "Stop Loss": pos["sl"],
 
             "Target 100": pos["t100"],
             "Target 127.2": pos["t127"],
@@ -801,10 +785,6 @@ def backtest(market):
     closed_df = pd.DataFrame(closed)
     open_df = pd.DataFrame(open_rows)
     hist_df = pd.DataFrame(history)
-
-    # =====================================
-    # ACCOUNTING
-    # =====================================
 
     realised = (
         float(closed_df["P&L"].sum())
@@ -835,10 +815,6 @@ def backtest(market):
     )
 
     difference = final_equity - expected_equity
-
-    # =====================================
-    # PERFORMANCE STATISTICS
-    # =====================================
 
     wins = (
         int((closed_df["P&L"] > 0).sum())
@@ -932,26 +908,13 @@ if st.button(
         with st.spinner("Loading NSE universe..."):
             stocks = get_stocks()
 
-        st.write(
-            "NSE EQ stocks found:",
-            len(stocks)
-        )
+        st.write("NSE EQ stocks found:", len(stocks))
 
-        with st.spinner(
-            "Loading historical data (cached where available)..."
-        ):
-
+        with st.spinner("Loading historical data..."):
             market, failed = get_data(stocks)
 
-        st.write(
-            "Stocks with usable data:",
-            len(market)
-        )
-
-        st.write(
-            "Stocks without usable data:",
-            len(failed)
-        )
+        st.write("Stocks with usable data:", len(market))
+        st.write("Stocks without usable data:", len(failed))
 
         result = backtest(market)
 
@@ -960,10 +923,6 @@ if st.button(
             st.stop()
 
         st.success("Backtest completed.")
-
-        # =================================
-        # PORTFOLIO SUMMARY
-        # =================================
 
         st.header("Portfolio Summary")
 
@@ -1020,15 +979,8 @@ if st.button(
 
         a, b, c = st.columns(3)
 
-        a.metric(
-            "Winning Exits",
-            result["wins"]
-        )
-
-        b.metric(
-            "Losing Exits",
-            result["losses"]
-        )
+        a.metric("Winning Exits", result["wins"])
+        b.metric("Losing Exits", result["losses"])
 
         c.metric(
             "Profit Factor",
@@ -1041,10 +993,6 @@ if st.button(
             "Maximum Drawdown",
             f"{result['max_dd']:.2f}%"
         )
-
-        # =================================
-        # ACCOUNTING RECONCILIATION
-        # =================================
 
         st.divider()
 
@@ -1073,10 +1021,6 @@ if st.button(
                 f"₹{result['difference']:,.2f}"
             )
 
-        # =================================
-        # OPEN POSITIONS
-        # =================================
-
         st.divider()
 
         st.subheader("Open Positions")
@@ -1091,10 +1035,6 @@ if st.button(
         else:
             st.info("No open positions.")
 
-        # =================================
-        # CLOSED TRADES
-        # =================================
-
         st.subheader("Closed Trade Records")
 
         if not result["closed"].empty:
@@ -1107,10 +1047,6 @@ if st.button(
         else:
             st.info("No closed trades.")
 
-        # =================================
-        # EQUITY CURVE
-        # =================================
-
         st.subheader("Equity Curve")
 
         if not result["history"].empty:
@@ -1119,30 +1055,26 @@ if st.button(
                 result["history"].set_index("Date")["Equity"]
             )
 
-        # =================================
-        # DOWNLOAD REPORTS
-        # =================================
-
         st.subheader("Download Reports")
 
         st.download_button(
             "Download Closed Trades",
             result["closed"].to_csv(index=False),
-            "closed_trades_v5.csv",
+            "closed_trades_v6.csv",
             "text/csv"
         )
 
         st.download_button(
             "Download Open Positions",
             result["open"].to_csv(index=False),
-            "open_positions_v5.csv",
+            "open_positions_v6.csv",
             "text/csv"
         )
 
         st.download_button(
             "Download Equity History",
             result["history"].to_csv(index=False),
-            "equity_history_v5.csv",
+            "equity_history_v6.csv",
             "text/csv"
         )
 
@@ -1151,7 +1083,7 @@ if st.button(
             pd.DataFrame({
                 "Failed Stock": failed
             }).to_csv(index=False),
-            "failed_stocks_v5.csv",
+            "failed_stocks_v6.csv",
             "text/csv"
         )
 
@@ -1160,5 +1092,5 @@ if st.button(
         st.error(f"Error: {e}")
 
 st.caption(
-    "KJ AI Trader V5 | Optimized Fibonacci Paper Backtesting"
+    "KJ AI Trader V6 | Swing Low Stop Loss | Paper Backtesting"
 )
