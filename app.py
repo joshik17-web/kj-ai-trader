@@ -1,3 +1,4 @@
+
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -7,7 +8,7 @@ import math
 from io import StringIO
 
 st.set_page_config(
-    page_title="KJ AI Trader Fibonacci V7",
+    page_title="KJ AI Trader Fibonacci V8",
     layout="wide"
 )
 
@@ -16,18 +17,23 @@ TRADE_SIZE = 20000.0
 MAX_POSITIONS = 5
 COST = 0.001
 
-# Stop 0.5% below original swing low
 SL_BUFFER_PCT = 0.005
 
 START = "2026-10-01"
 END = "2026-11-01"
 
-st.title("KJ AI Trader | Fibonacci V7")
-st.caption("61.8% & 78.6% Entries | 50-25-25 Target Booking")
+RECOVERY_LOOKAHEAD = 5
+
+st.title("KJ AI Trader | Fibonacci V8")
+
+st.caption(
+    "61.8% & 78.6% Entries | "
+    "50-25-25 Target Booking | SL Diagnostics"
+)
 
 st.info(
     "EMA 9/21 | BUY 61.8%, 78.6% | "
-    "SL below swing low | "
+    "SL below original swing low | "
     "Targets: 50% at 100%, 25% at 127.2%, "
     "remaining 25% at 161.8%"
 )
@@ -243,7 +249,6 @@ def prepare_signals(data):
 
                     setup_id += 1
 
-                    # SL below original swing low
                     sl = swing_low * (1 - SL_BUFFER_PCT)
 
                     active = {
@@ -319,7 +324,8 @@ def close_lot(
     price,
     timestamp,
     reason,
-    closed
+    closed,
+    diagnostics=None
 ):
 
     qty = min(
@@ -347,7 +353,7 @@ def close_lot(
 
     cash += exit_value - exit_fee
 
-    closed.append({
+    record = {
 
         "Stock": pos["symbol"],
         "Setup ID": pos["setup"],
@@ -368,12 +374,89 @@ def close_lot(
 
         "Exit Reason": reason
 
-    })
+    }
+
+    if diagnostics:
+        record.update(diagnostics)
+
+    closed.append(record)
 
     lot["remaining"] -= qty
     lot["fee_remaining"] -= entry_fee
 
     return cash
+
+
+# =====================================
+# SL RECOVERY ANALYSIS
+# =====================================
+
+def add_recovery_diagnostics(closed_df, market):
+
+    if closed_df.empty:
+        return closed_df
+
+    df = closed_df.copy()
+
+    df["Recovery Candles Available"] = np.nan
+    df["Recovery 5 Bars Max High"] = np.nan
+    df["Recovered Entry in 5 Bars"] = np.nan
+    df["Recovered T1 in 5 Bars"] = np.nan
+
+    sl_mask = df["Exit Reason"] == "SWING LOW SL"
+
+    for idx in df.index[sl_mask]:
+
+        trade = df.loc[idx]
+
+        symbol = trade["Stock"]
+        stock_data = market.get(symbol)
+
+        if stock_data is None:
+            continue
+
+        try:
+
+            exit_time = pd.Timestamp(trade["Exit Date"])
+
+            location = stock_data.index.get_indexer(
+                [exit_time]
+            )[0]
+
+            if location < 0:
+                continue
+
+            future = stock_data.iloc[
+                location + 1:
+                location + 1 + RECOVERY_LOOKAHEAD
+            ]
+
+            if future.empty:
+                df.at[idx, "Recovery Candles Available"] = 0
+                df.at[idx, "Recovered Entry in 5 Bars"] = False
+                df.at[idx, "Recovered T1 in 5 Bars"] = False
+                continue
+
+            max_high = float(future["High"].max())
+
+            entry_price = float(trade["Entry Price"])
+            target1 = float(trade["Target 1 Price"])
+
+            df.at[idx, "Recovery Candles Available"] = len(future)
+            df.at[idx, "Recovery 5 Bars Max High"] = max_high
+
+            df.at[idx, "Recovered Entry in 5 Bars"] = (
+                max_high >= entry_price
+            )
+
+            df.at[idx, "Recovered T1 in 5 Bars"] = (
+                max_high >= target1
+            )
+
+        except Exception:
+            continue
+
+    return df
 
 
 # =====================================
@@ -458,7 +541,22 @@ def backtest(market):
 
             pos["last"] = float(row.Close)
 
+            # Update each lot's progress before exit checks.
+
+            for lot in pos["lots"]:
+
+                if lot["remaining"] > 0:
+
+                    lot["bars_held"] += 1
+
+                    lot["max_high"] = max(
+                        lot["max_high"],
+                        float(row.High)
+                    )
+
+            # =================================
             # STOP LOSS
+            # =================================
 
             if float(row.Low) <= pos["sl"]:
 
@@ -467,7 +565,94 @@ def backtest(market):
                 else:
                     exit_price = pos["sl"]
 
+                candle_high = float(row.High)
+
+                same_candle_t1 = (
+                    candle_high >= pos["t100"]
+                )
+
+                same_candle_t2 = (
+                    candle_high >= pos["t127"]
+                )
+
+                same_candle_t3 = (
+                    candle_high >= pos["t161"]
+                )
+
+                if same_candle_t3:
+                    highest_target = "FIB 161.8"
+                elif same_candle_t2:
+                    highest_target = "FIB 127.2"
+                elif same_candle_t1:
+                    highest_target = "FIB 100"
+                else:
+                    highest_target = "NONE"
+
                 for lot in pos["lots"]:
+
+                    if lot["remaining"] <= 0:
+                        continue
+
+                    entry = float(lot["entry"])
+                    sl = float(pos["sl"])
+
+                    risk_per_share = entry - sl
+
+                    risk_pct = (
+                        risk_per_share / entry * 100
+                        if entry > 0
+                        else 0.0
+                    )
+
+                    max_high = float(lot["max_high"])
+
+                    max_favourable_pct = (
+                        (max_high - entry) / entry * 100
+                        if entry > 0
+                        else 0.0
+                    )
+
+                    diagnostics = {
+
+                        "Swing Low": float(pos["swing_low"]),
+                        "Stop Loss Price": sl,
+
+                        "Target 1 Price": float(pos["t100"]),
+
+                        "Risk Per Share": risk_per_share,
+                        "Initial Risk %": risk_pct,
+
+                        "Initial Lot Quantity": int(lot["original_qty"]),
+                        "Initial Lot Risk ₹": (
+                            risk_per_share * lot["original_qty"]
+                        ),
+
+                        "Bars Held": int(lot["bars_held"]),
+
+                        "Max High Before SL": max_high,
+                        "Max Favorable Move %": max_favourable_pct,
+
+                        "SL Same Candle As Entry": (
+                            timestamp == lot["date"]
+                        ),
+
+                        "T1 Hit Earlier": bool(
+                            lot["t1_hit_before"]
+                        ),
+
+                        "SL & T1 Same Candle": same_candle_t1,
+
+                        "SL & Any Target Same Candle": (
+                            same_candle_t1
+                            or same_candle_t2
+                            or same_candle_t3
+                        ),
+
+                        "Highest Target Touched On SL Candle": (
+                            highest_target
+                        )
+
+                    }
 
                     cash = close_lot(
                         cash,
@@ -477,14 +662,16 @@ def backtest(market):
                         exit_price,
                         timestamp,
                         "SWING LOW SL",
-                        closed
+                        closed,
+                        diagnostics
                     )
 
                 del positions[symbol]
                 continue
 
+            # =================================
             # TARGET PARTIAL EXITS
-            # T1 = 50%, T2 = 25%, T3 = remaining 25%
+            # =================================
 
             targets = [
 
@@ -528,6 +715,14 @@ def backtest(market):
                     )
 
                 pos["hits"].add(key)
+
+            # If T1 was reached on a previous non-SL candle,
+            # retain that information for any later SL.
+
+            if float(row.High) >= pos["t100"]:
+
+                for lot in pos["lots"]:
+                    lot["t1_hit_before"] = True
 
             remaining = sum(
                 lot["remaining"]
@@ -638,8 +833,6 @@ def backtest(market):
                 cash -= investment + fee
 
                 # Exact 50% / 25% / remaining 25%
-                # Integer quantities are rounded so total
-                # target quantities always equal original qty.
 
                 first = math.ceil(qty * 0.50)
                 second = math.floor(qty * 0.25)
@@ -652,13 +845,20 @@ def backtest(market):
                     "entry": entry,
 
                     "remaining": qty,
+                    "original_qty": qty,
+
                     "fee_remaining": fee,
 
                     "target_qty": [
                         first,
                         second,
                         third
-                    ]
+                    ],
+
+                    "max_high": entry,
+                    "bars_held": 0,
+
+                    "t1_hit_before": False
 
                 })
 
@@ -782,6 +982,13 @@ def backtest(market):
         })
 
     closed_df = pd.DataFrame(closed)
+
+    # Add post-SL recovery information.
+    closed_df = add_recovery_diagnostics(
+        closed_df,
+        market
+    )
+
     open_df = pd.DataFrame(open_rows)
     hist_df = pd.DataFrame(history)
 
@@ -894,6 +1101,123 @@ def backtest(market):
 
 
 # =====================================
+# SL DIAGNOSTIC TABLES
+# =====================================
+
+def make_sl_reports(closed_df):
+
+    if closed_df.empty:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    sl_df = closed_df[
+        closed_df["Exit Reason"] == "SWING LOW SL"
+    ].copy()
+
+    if sl_df.empty:
+        return sl_df, pd.DataFrame(), pd.DataFrame()
+
+    entry_summary = (
+        sl_df.groupby("Entry Level")
+        .agg(
+            SL_Exits=("P&L", "count"),
+            SL_PnL=("P&L", "sum"),
+            Average_Risk_Pct=("Initial Risk %", "mean"),
+            Average_Max_Favourable_Pct=(
+                "Max Favorable Move %",
+                "mean"
+            ),
+            T1_Hit_Earlier=("T1 Hit Earlier", "sum"),
+            SL_T1_Same_Candle=(
+                "SL & T1 Same Candle",
+                "sum"
+            ),
+            Recovered_Entry_5_Bars=(
+                "Recovered Entry in 5 Bars",
+                "sum"
+            ),
+            Recovered_T1_5_Bars=(
+                "Recovered T1 in 5 Bars",
+                "sum"
+            )
+        )
+        .reset_index()
+    )
+
+    stock_summary = (
+        sl_df.groupby("Stock")
+        .agg(
+            SL_Exits=("P&L", "count"),
+            SL_PnL=("P&L", "sum"),
+            Average_Risk_Pct=("Initial Risk %", "mean"),
+            Average_Max_Favourable_Pct=(
+                "Max Favorable Move %",
+                "mean"
+            ),
+            T1_Hit_Earlier=("T1 Hit Earlier", "sum"),
+            Recovered_Entry_5_Bars=(
+                "Recovered Entry in 5 Bars",
+                "sum"
+            )
+        )
+        .reset_index()
+        .sort_values("SL_PnL")
+    )
+
+    candle_summary = pd.DataFrame({
+
+        "Diagnostic": [
+
+            "SL on same candle as entry",
+            "T1 touched on earlier candle before SL",
+            "SL and T1 touched on same candle",
+            "SL and any target touched on same candle",
+            "Recovered entry within next 5 candles",
+            "Recovered T1 within next 5 candles"
+
+        ],
+
+        "Count": [
+
+            int(sl_df["SL Same Candle As Entry"].sum()),
+
+            int(sl_df["T1 Hit Earlier"].sum()),
+
+            int(sl_df["SL & T1 Same Candle"].sum()),
+
+            int(sl_df["SL & Any Target Same Candle"].sum()),
+
+            int(
+                sl_df["Recovered Entry in 5 Bars"]
+                .fillna(False)
+                .astype(bool)
+                .sum()
+            ),
+
+            int(
+                sl_df["Recovered T1 in 5 Bars"]
+                .fillna(False)
+                .astype(bool)
+                .sum()
+            )
+
+        ]
+
+    })
+
+    entry_summary.columns = [
+        str(c).replace("_", " ")
+        for c in entry_summary.columns
+    ]
+
+    stock_summary.columns = [
+        str(c).replace("_", " ")
+        for c in stock_summary.columns
+    ]
+
+    return sl_df, entry_summary, stock_summary, candle_summary
+
+
+# =====================================
 # DASHBOARD
 # =====================================
 
@@ -921,7 +1245,7 @@ if st.button(
             st.error("No usable historical data.")
             st.stop()
 
-        st.success("V7 Backtest completed.")
+        st.success("V8 Backtest completed.")
 
         st.header("Portfolio Summary")
 
@@ -1022,6 +1346,95 @@ if st.button(
 
         st.divider()
 
+        # =================================
+        # SL DIAGNOSTICS
+        # =================================
+
+        st.header("Stop Loss Diagnostics")
+
+        (
+            sl_df,
+            entry_summary,
+            stock_summary,
+            candle_summary
+        ) = make_sl_reports(result["closed"])
+
+        if not sl_df.empty:
+
+            st.subheader("61.8% vs 78.6% SL Comparison")
+
+            st.dataframe(
+                entry_summary.round(2),
+                use_container_width=True
+            )
+
+            st.subheader("SL Behaviour Summary")
+
+            st.dataframe(
+                candle_summary,
+                use_container_width=True
+            )
+
+            st.subheader("Stock-wise SL Analysis")
+
+            st.dataframe(
+                stock_summary.round(2),
+                use_container_width=True
+            )
+
+            st.subheader("Individual SL Records")
+
+            sl_columns = [
+
+                "Stock",
+                "Entry Level",
+                "Entry Date",
+                "Exit Date",
+                "Entry Price",
+                "Stop Loss Price",
+                "Risk Per Share",
+                "Initial Risk %",
+                "Initial Lot Risk ₹",
+                "Bars Held",
+                "Max High Before SL",
+                "Max Favorable Move %",
+                "T1 Hit Earlier",
+                "SL & T1 Same Candle",
+                "Highest Target Touched On SL Candle",
+                "Recovery 5 Bars Max High",
+                "Recovered Entry in 5 Bars",
+                "Recovered T1 in 5 Bars",
+                "P&L"
+
+            ]
+
+            available_columns = [
+                c for c in sl_columns
+                if c in sl_df.columns
+            ]
+
+            st.dataframe(
+                sl_df[available_columns].round(2),
+                use_container_width=True
+            )
+
+            st.download_button(
+                "Download SL Diagnostics",
+                sl_df.to_csv(index=False),
+                "sl_diagnostics_v8.csv",
+                "text/csv"
+            )
+
+        else:
+
+            st.info("No stop-loss exits were recorded.")
+
+        st.divider()
+
+        # =================================
+        # OPEN POSITIONS
+        # =================================
+
         st.subheader("Open Positions")
 
         if not result["open"].empty:
@@ -1033,6 +1446,10 @@ if st.button(
 
         else:
             st.info("No open positions.")
+
+        # =================================
+        # CLOSED TRADES
+        # =================================
 
         st.subheader("Closed Trade Records")
 
@@ -1046,6 +1463,10 @@ if st.button(
         else:
             st.info("No closed trades.")
 
+        # =================================
+        # EQUITY CURVE
+        # =================================
+
         st.subheader("Equity Curve")
 
         if not result["history"].empty:
@@ -1054,26 +1475,30 @@ if st.button(
                 result["history"].set_index("Date")["Equity"]
             )
 
+        # =================================
+        # DOWNLOAD REPORTS
+        # =================================
+
         st.subheader("Download Reports")
 
         st.download_button(
             "Download Closed Trades",
             result["closed"].to_csv(index=False),
-            "closed_trades_v7.csv",
+            "closed_trades_v8.csv",
             "text/csv"
         )
 
         st.download_button(
             "Download Open Positions",
             result["open"].to_csv(index=False),
-            "open_positions_v7.csv",
+            "open_positions_v8.csv",
             "text/csv"
         )
 
         st.download_button(
             "Download Equity History",
             result["history"].to_csv(index=False),
-            "equity_history_v7.csv",
+            "equity_history_v8.csv",
             "text/csv"
         )
 
@@ -1082,7 +1507,7 @@ if st.button(
             pd.DataFrame({
                 "Failed Stock": failed
             }).to_csv(index=False),
-            "failed_stocks_v7.csv",
+            "failed_stocks_v8.csv",
             "text/csv"
         )
 
@@ -1091,6 +1516,7 @@ if st.button(
         st.error(f"Error: {e}")
 
 st.caption(
-    "KJ AI Trader V7 | 61.8% & 78.6% Entries | "
-    "50-25-25 Target Booking | Paper Backtesting"
+    "KJ AI Trader V8 | 61.8% & 78.6% Entries | "
+    "50-25-25 Target Booking | SL Diagnostics | "
+    "Paper Backtesting"
 )
