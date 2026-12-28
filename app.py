@@ -7,7 +7,7 @@ import math
 from io import StringIO
 
 st.set_page_config(
-    page_title="KJ AI Trader Fibonacci V6",
+    page_title="KJ AI Trader Fibonacci V7",
     layout="wide"
 )
 
@@ -22,12 +22,14 @@ SL_BUFFER_PCT = 0.005
 START = "2026-10-01"
 END = "2026-11-01"
 
-st.title("KJ AI Trader | Fibonacci V6")
-st.caption("Swing Low Stop Loss | NSE Historical Paper Backtesting")
+st.title("KJ AI Trader | Fibonacci V7")
+st.caption("61.8% & 78.6% Entries | 50-25-25 Target Booking")
 
 st.info(
-    "EMA 9/21 | BUY 50%, 61.8%, 78.6% | "
-    "SL below swing low | Targets 100%, 127.2%, 161.8%"
+    "EMA 9/21 | BUY 61.8%, 78.6% | "
+    "SL below swing low | "
+    "Targets: 50% at 100%, 25% at 127.2%, "
+    "remaining 25% at 161.8%"
 )
 
 
@@ -190,7 +192,6 @@ def prepare_signals(data):
 
     n = len(df)
 
-    fib50 = np.full(n, np.nan)
     fib618 = np.full(n, np.nan)
     fib786 = np.full(n, np.nan)
 
@@ -203,7 +204,6 @@ def prepare_signals(data):
 
     setup_ids = np.zeros(n, dtype=np.int32)
 
-    buy50 = np.zeros(n, dtype=bool)
     buy618 = np.zeros(n, dtype=bool)
     buy786 = np.zeros(n, dtype=bool)
 
@@ -253,7 +253,6 @@ def prepare_signals(data):
                         "swing_low": swing_low,
                         "sl": sl,
 
-                        "fib50": swing_high - distance * 0.50,
                         "fib618": swing_high - distance * 0.618,
                         "fib786": swing_high - distance * 0.786,
 
@@ -270,7 +269,6 @@ def prepare_signals(data):
 
         setup_ids[i] = active["id"]
 
-        fib50[i] = active["fib50"]
         fib618[i] = active["fib618"]
         fib786[i] = active["fib786"]
 
@@ -284,7 +282,6 @@ def prepare_signals(data):
         if not trend[i]:
             continue
 
-        buy50[i] = lows[i] <= active["fib50"]
         buy618[i] = lows[i] <= active["fib618"]
         buy786[i] = lows[i] <= active["fib786"]
 
@@ -294,7 +291,6 @@ def prepare_signals(data):
 
     df["SetupID"] = setup_ids
 
-    df["Fib50"] = fib50
     df["Fib618"] = fib618
     df["Fib786"] = fib786
 
@@ -305,7 +301,6 @@ def prepare_signals(data):
     df["Target127"] = target127
     df["Target161"] = target161
 
-    df["Buy50"] = buy50
     df["Buy618"] = buy618
     df["Buy786"] = buy786
 
@@ -489,6 +484,7 @@ def backtest(market):
                 continue
 
             # TARGET PARTIAL EXITS
+            # T1 = 50%, T2 = 25%, T3 = remaining 25%
 
             targets = [
 
@@ -597,7 +593,6 @@ def backtest(market):
 
             levels = [
 
-                ("50", row.Buy50, row.Fib50),
                 ("61.8", row.Buy618, row.Fib618),
                 ("78.6", row.Buy786, row.Fib786)
 
@@ -642,8 +637,12 @@ def backtest(market):
 
                 cash -= investment + fee
 
-                first = math.ceil(qty / 3)
-                second = qty // 3
+                # Exact 50% / 25% / remaining 25%
+                # Integer quantities are rounded so total
+                # target quantities always equal original qty.
+
+                first = math.ceil(qty * 0.50)
+                second = math.floor(qty * 0.25)
                 third = qty - first - second
 
                 pos["lots"].append({
@@ -922,7 +921,7 @@ if st.button(
             st.error("No usable historical data.")
             st.stop()
 
-        st.success("Backtest completed.")
+        st.success("V7 Backtest completed.")
 
         st.header("Portfolio Summary")
 
@@ -1060,21 +1059,21 @@ if st.button(
         st.download_button(
             "Download Closed Trades",
             result["closed"].to_csv(index=False),
-            "closed_trades_v6.csv",
+            "closed_trades_v7.csv",
             "text/csv"
         )
 
         st.download_button(
             "Download Open Positions",
             result["open"].to_csv(index=False),
-            "open_positions_v6.csv",
+            "open_positions_v7.csv",
             "text/csv"
         )
 
         st.download_button(
             "Download Equity History",
             result["history"].to_csv(index=False),
-            "equity_history_v6.csv",
+            "equity_history_v7.csv",
             "text/csv"
         )
 
@@ -1083,7 +1082,7 @@ if st.button(
             pd.DataFrame({
                 "Failed Stock": failed
             }).to_csv(index=False),
-            "failed_stocks_v6.csv",
+            "failed_stocks_v7.csv",
             "text/csv"
         )
 
@@ -1092,5 +1091,6 @@ if st.button(
         st.error(f"Error: {e}")
 
 st.caption(
-    "KJ AI Trader V6 | Swing Low Stop Loss | Paper Backtesting"
+    "KJ AI Trader V7 | 61.8% & 78.6% Entries | "
+    "50-25-25 Target Booking | Paper Backtesting"
 )
