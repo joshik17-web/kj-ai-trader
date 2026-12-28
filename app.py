@@ -1,297 +1,443 @@
-import streamlit as st
-import pandas as pd
+import io
+import zipfile
+from datetime import datetime, timedelta
+
 import numpy as np
-import yfinance as yf
+import pandas as pd
 import plotly.graph_objects as go
+import streamlit as st
+import yfinance as yf
 
-st.set_page_config(page_title='KJ AI Trader 11.28', page_icon='📊', layout='wide')
-st.title('📊 KJ AI Trader 11.28 – One-Year Strategy Research')
-st.caption('Fixed 1-year daily historical simulation | Seven-stock universe | Educational paper research only')
+st.set_page_config(page_title="KJ AI Trader 11.29", page_icon="📊", layout="wide")
+st.title("📊 KJ AI Trader 11.29")
+st.caption("11.16 strategy reconstruction | Historical research & virtual simulation only")
 
+# 11.16-recovered universe plus the later seven-stock research universe.
 STOCKS = {
-    'RELIANCE': 'RELIANCE.NS', 'LT': 'LT.NS', 'HDFCBANK': 'HDFCBANK.NS',
-    'SBIN': 'SBIN.NS', 'TCS': 'TCS.NS', 'BHARTIARTL': 'BHARTIARTL.NS',
-    'SUNPHARMA': 'SUNPHARMA.NS'
+    "RELIANCE": "RELIANCE.NS",
+    "LT": "LT.NS",
+    "HDFCBANK": "HDFCBANK.NS",
+    "SBIN": "SBIN.NS",
+    "TCS": "TCS.NS",
+    "BHARTIARTL": "BHARTIARTL.NS",
+    "SUNPHARMA": "SUNPHARMA.NS",
 }
-DATA_PERIOD = '2y'  # extra history is only for indicator warm-up; simulation remains 1 year
-INITIAL_CAPITAL = 100000.0
-RISK_PCT = 0.01
-MAX_ALLOCATION_PCT = 0.20
-MAX_POSITIONS = 4
-COST_PER_SIDE = 0.001  # approximate 10 bps per side; not a broker contract-note calculation
+PERIODS = {"1 Year": "1y", "2 Years": "2y", "5 Years": "5y", "10 Years": "10y"}
+STRATEGIES = ["OLD", "NEW", "HYBRID"]
+FACTOR_MODES = ["BASELINE", "BASE + VWAP", "BASE + ADX", "BASE + VWAP + ADX"]
 
-@st.cache_data(ttl=1800, show_spinner=False)
-def download_data(symbol):
+
+def safe_num(x, default=0.0):
     try:
-        d = yf.download(symbol, period=DATA_PERIOD, interval='1d', auto_adjust=True,
-                        progress=False, threads=False)
-        if d is None or d.empty:
-            return pd.DataFrame()
-        if isinstance(d.columns, pd.MultiIndex):
-            d.columns = d.columns.get_level_values(0)
-        cols = ['Open', 'High', 'Low', 'Close', 'Volume']
-        if not all(c in d.columns for c in cols):
-            return pd.DataFrame()
-        d = d[cols].apply(pd.to_numeric, errors='coerce').dropna(subset=['Open','High','Low','Close'])
-        return d[~d.index.duplicated(keep='last')].sort_index()
+        v = float(x)
+        return v if np.isfinite(v) else default
     except Exception:
-        return pd.DataFrame()
+        return default
 
 
-def add_indicators(raw, nifty=None):
+def pf_value(trades):
+    if trades.empty:
+        return 0.0
+    wins = trades.loc[trades["Net P&L ₹"] > 0, "Net P&L ₹"].sum()
+    losses = abs(trades.loc[trades["Net P&L ₹"] < 0, "Net P&L ₹"].sum())
+    return wins / losses if losses else (float("inf") if wins > 0 else 0.0)
+
+
+def add_indicators(raw):
     d = raw.copy()
-    c, h, l, v = d.Close, d.High, d.Low, d.Volume
     for n in (20, 50, 200):
-        d[f'EMA{n}'] = c.ewm(span=n, adjust=False).mean()
-    delta = c.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    d['RSI'] = 100 - 100/(1+rs)
-    d.loc[(loss == 0) & (gain > 0), 'RSI'] = 100
-    prev = c.shift(1)
-    tr = pd.concat([(h-l), (h-prev).abs(), (l-prev).abs()], axis=1).max(axis=1)
-    d['ATR'] = tr.ewm(alpha=1/14, adjust=False).mean()
-    d['ATR_PCT'] = 100*d.ATR/c
-    d['RVOL'] = v/v.rolling(20).mean().replace(0, np.nan)
-    up_move, down_move = h.diff(), -l.diff()
-    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0), index=d.index)
-    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0), index=d.index)
-    plus_di = 100*plus_dm.ewm(alpha=1/14, adjust=False).mean()/d.ATR.replace(0,np.nan)
-    minus_di = 100*minus_dm.ewm(alpha=1/14, adjust=False).mean()/d.ATR.replace(0,np.nan)
-    dx = 100*(plus_di-minus_di).abs()/(plus_di+minus_di).replace(0,np.nan)
-    d['ADX'] = dx.ewm(alpha=1/14, adjust=False).mean()
-    mid, sd = c.rolling(20).mean(), c.rolling(20).std()
-    d['BB_WIDTH'] = 100*(4*sd)/mid.replace(0,np.nan)
-    d['BB_EXPANSION'] = d.BB_WIDTH > d.BB_WIDTH.shift(1)
-    typical = (h+l+c)/3
-    d['VWAP20'] = (typical*v).rolling(20).sum()/v.rolling(20).sum().replace(0,np.nan)
-    d['PRIOR20_HIGH'] = h.shift(1).rolling(20).max()
-    if nifty is not None and not nifty.empty:
-        b = nifty.Close.reindex(d.index).ffill()
-        d['RS_NIFTY'] = 100*((c/c.shift(20)-1)-(b/b.shift(20)-1))
+        d[f"EMA{n}"] = d["Close"].ewm(span=n, adjust=False).mean()
+
+    delta = d["Close"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    avg_gain = gain.ewm(alpha=1 / 14, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
+    d["RSI"] = 100 - 100 / (1 + avg_gain / avg_loss)
+
+    prev_close = d["Close"].shift(1)
+    tr = pd.concat([
+        d["High"] - d["Low"],
+        (d["High"] - prev_close).abs(),
+        (d["Low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+    d["ATR"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    d["VolumeRatio"] = d["Volume"] / d["Volume"].rolling(20).mean().replace(0, np.nan)
+    d["EMA50_Rising"] = d["EMA50"] > d["EMA50"].shift(5)
+
+    # Rolling 20-session volume-weighted typical price (daily VWAP proxy).
+    typical = (d["High"] + d["Low"] + d["Close"]) / 3
+    vol_sum = d["Volume"].rolling(20).sum().replace(0, np.nan)
+    d["VWAP20"] = (typical * d["Volume"]).rolling(20).sum() / vol_sum
+
+    up_move = d["High"].diff()
+    down_move = -d["Low"].diff()
+    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=d.index)
+    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=d.index)
+    atr14 = tr.ewm(alpha=1 / 14, adjust=False).mean().replace(0, np.nan)
+    plus_di = 100 * plus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr14
+    minus_di = 100 * minus_dm.ewm(alpha=1 / 14, adjust=False).mean() / atr14
+    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+    d["ADX"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
+
+    return d.replace([np.inf, -np.inf], np.nan).dropna()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_stock(symbol, selected_period):
+    # Fetch extra warm-up history so EMA200 is available for the first
+    # evaluation date. The displayed/test period is trimmed afterwards.
+    fetch_period = {"1y": "2y", "2y": "3y", "5y": "6y", "10y": "max"}[selected_period]
+    raw = yf.download(symbol, period=fetch_period, interval="1d",
+                      auto_adjust=True, progress=False, threads=False)
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(c in raw.columns for c in required):
+        return pd.DataFrame()
+    raw = raw[required].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(raw) < 230:
+        return pd.DataFrame()
+    data = add_indicators(raw)
+    cutoff = data.index.max() - pd.DateOffset(years=int(selected_period[0]))
+    return data.loc[data.index >= cutoff].copy()
+
+
+def signal_series(d, strategy, factor_mode):
+    below = d["Close"] < d["EMA20"]
+    two_below = below & below.shift(1).fillna(False)
+    trend = (
+        (d["Close"] > d["EMA200"]) &
+        (d["Close"] > d["EMA50"]) &
+        (d["EMA20"] > d["EMA50"]) &
+        (d["EMA50"] > d["EMA200"]) &
+        d["EMA50_Rising"] &
+        d["RSI"].between(52, 67) &
+        (d["VolumeRatio"] >= 0.9)
+    )
+    if strategy == "OLD":
+        buy = (
+            (d["Close"] > d["EMA200"]) &
+            (d["EMA20"] > d["EMA50"]) &
+            (d["EMA50"] > d["EMA200"]) &
+            d["RSI"].between(50, 68) &
+            (d["VolumeRatio"] >= 0.8)
+        )
+        sell = below | (d["RSI"] < 45)
+    elif strategy == "NEW":
+        buy = trend
+        sell = two_below | (d["RSI"] < 42)
     else:
-        d['RS_NIFTY'] = np.nan
-    # Weighted research score. It is a rule score, not a probability.
-    conditions = {
-        'Trend': (c > d.EMA200) & (d.EMA50 > d.EMA200),
-        'EMA50 rising': d.EMA50 > d.EMA50.shift(5),
-        'Momentum': d.RSI.between(50, 70),
-        'Relative strength': d.RS_NIFTY > 0,
-        'Relative volume': d.RVOL >= 1.2,
-        'VWAP proxy': c > d.VWAP20,
-        'ADX': d.ADX >= 18,
-        'BB expansion': d.BB_EXPANSION,
-        '20D breakout': c > d.PRIOR20_HIGH,
-    }
-    weights = {'Trend':20, 'EMA50 rising':10, 'Momentum':12, 'Relative strength':12,
-               'Relative volume':10, 'VWAP proxy':10, 'ADX':10, 'BB expansion':6, '20D breakout':10}
-    d['SCORE'] = sum(conditions[k].fillna(False).astype(int)*w for k,w in weights.items())
-    # Entry is evaluated on today's close; execution is next session's open.
-    d['ENTRY_SIGNAL'] = (d.SCORE >= 65) & (c > d.EMA50) & (d.RSI.between(50,70)) & (d.ADX >= 18)
-    d['EXIT_SIGNAL'] = (c < d.EMA20)
-    return d.replace([np.inf,-np.inf], np.nan)
+        buy = trend
+        sell = (d["Close"] < d["EMA50"]) | two_below | (d["RSI"] < 40)
+
+    if factor_mode in ("BASE + VWAP", "BASE + VWAP + ADX"):
+        buy = buy & (d["Close"] > d["VWAP20"])
+    if factor_mode in ("BASE + ADX", "BASE + VWAP + ADX"):
+        buy = buy & (d["ADX"] >= 18)
+    return buy.fillna(False), sell.fillna(False)
 
 
-def run_portfolio(data_map):
-    all_dates = sorted(set().union(*[set(x.index) for x in data_map.values()]))
-    test_start = max(all_dates) - pd.DateOffset(years=1)
-    dates = [day for day in all_dates if day >= test_start]
-    cash = INITIAL_CAPITAL
-    positions = {}
-    trades, equity_rows = [], []
-    for i, day in enumerate(dates):
-        # Process exits first. Stop is checked before target if both are touched (conservative assumption).
-        for stock in list(positions):
-            d = data_map[stock]
-            if day not in d.index:
-                continue
-            row = d.loc[day]
-            p = positions[stock]
-            exit_price, reason = None, None
-            if row.Low <= p['stop']:
-                exit_price, reason = p['stop'], 'Stop-loss'
-            elif row.High >= p['target']:
-                exit_price, reason = p['target'], 'Target'
-            elif bool(row.EXIT_SIGNAL):
-                exit_price, reason = float(row.Close), 'Close below EMA20'
-            elif (day - p['entry_date']).days >= 30:
-                exit_price, reason = float(row.Close), 'Time exit (30 calendar days)'
-            if exit_price is not None:
-                gross = (exit_price-p['entry'])*p['qty']
-                charges = (p['entry']*p['qty'] + exit_price*p['qty'])*COST_PER_SIDE
-                net = gross-charges
-                cash += p['entry']*p['qty'] + gross - exit_price*p['qty']*COST_PER_SIDE
-                trades.append({'Stock':stock,'Entry date':p['entry_date'].date(),'Exit date':day.date(),
-                               'Entry price':p['entry'],'Exit price':round(exit_price,2),'Qty':p['qty'],
-                               'Gross P&L':round(gross,2),'Estimated charges':round(charges,2),
-                               'Net P&L':round(net,2),'Return %':round(100*net/(p['entry']*p['qty']),2),
-                               'Exit reason':reason})
-                del positions[stock]
-        # New entries use yesterday's completed signal and today's open.
-        for stock, d in data_map.items():
-            if len(positions) >= MAX_POSITIONS:
-                break
-            if stock in positions or day not in d.index:
-                continue
-            loc = d.index.get_loc(day)
-            if not isinstance(loc, (int, np.integer)) or loc == 0:
-                continue
-            prev = d.iloc[loc-1]
-            row = d.iloc[loc]
-            if not bool(prev.ENTRY_SIGNAL) or pd.isna(row.Open) or pd.isna(prev.ATR):
-                continue
-            entry = float(row.Open)
-            stop_dist = 2.0*float(prev.ATR)
-            if stop_dist <= 0 or entry <= stop_dist:
-                continue
-            risk_budget = cash*RISK_PCT
-            qty_risk = int(risk_budget/stop_dist)
-            qty_alloc = int(min(cash, INITIAL_CAPITAL*MAX_ALLOCATION_PCT)/entry)
-            qty = min(qty_risk, qty_alloc)
-            if qty <= 0:
-                continue
-            required = entry*qty*(1+COST_PER_SIDE)
-            if required > cash:
-                qty = int(cash/(entry*(1+COST_PER_SIDE)))
-                required = entry*qty*(1+COST_PER_SIDE)
-            if qty <= 0:
-                continue
-            cash -= required
-            positions[stock] = {'entry':entry,'qty':qty,'entry_date':day,
-                                'stop':entry-stop_dist,'target':entry+3*stop_dist}
-        # Mark open positions to market.
-        market_value = 0.0
-        for stock,p in positions.items():
-            d=data_map[stock]
-            if day in d.index:
-                market_value += float(d.loc[day].Close)*p['qty']
+def backtest_stock(stock, d, strategy, factor_mode, capital, risk_pct,
+                   allocation_pct, cost_bps):
+    if d.empty or len(d) < 3:
+        return []
+    buy, sell = signal_series(d, strategy, factor_mode)
+    fee = cost_bps / 10000.0
+    cash = float(capital)
+    pos = None
+    trades = []
+
+    for i in range(1, len(d)):
+        row = d.iloc[i]
+        prev = d.iloc[i - 1]
+        date = d.index[i]
+
+        # Exit decisions use the previous completed bar; simulated fill is today's open.
+        if pos is not None:
+            exit_reason = None
+            if bool(sell.iloc[i - 1]):
+                exit_reason = "NEXT-OPEN SIGNAL EXIT"
             else:
-                market_value += p['entry']*p['qty']
-        equity_rows.append({'Date':day,'Equity':cash+market_value,'Cash':cash,'Open positions':len(positions)})
-    # Close any remaining positions at the final available close.
-    if dates:
-        last_day = dates[-1]
-        for stock,p in list(positions.items()):
-            d=data_map[stock]
-            eligible=d.loc[:last_day]
-            if eligible.empty: continue
-            exit_price=float(eligible.iloc[-1].Close)
-            gross=(exit_price-p['entry'])*p['qty']
-            charges=(p['entry']*p['qty']+exit_price*p['qty'])*COST_PER_SIDE
-            net=gross-charges
-            cash += p['entry']*p['qty']+gross-exit_price*p['qty']*COST_PER_SIDE
-            trades.append({'Stock':stock,'Entry date':p['entry_date'].date(),'Exit date':eligible.index[-1].date(),
-                           'Entry price':p['entry'],'Exit price':round(exit_price,2),'Qty':p['qty'],
-                           'Gross P&L':round(gross,2),'Estimated charges':round(charges,2),
-                           'Net P&L':round(net,2),'Return %':round(100*net/(p['entry']*p['qty']),2),
-                           'Exit reason':'End of test period'})
-        positions.clear()
-        if equity_rows:
-            equity_rows[-1]['Equity']=cash
-            equity_rows[-1]['Cash']=cash
-            equity_rows[-1]['Open positions']=0
-    return pd.DataFrame(trades), pd.DataFrame(equity_rows)
+                if strategy == "HYBRID":
+                    pos["high_close"] = max(pos["high_close"], float(prev["Close"]))
+                    pos["stop"] = max(pos["stop"], pos["high_close"] - 3 * safe_num(prev["ATR"]))
+                op, lo = float(row["Open"]), float(row["Low"])
+                hi = float(row["High"])
+                if op <= pos["stop"]:
+                    exit_price, exit_reason = op, "STOP GAP"
+                elif lo <= pos["stop"]:
+                    exit_price, exit_reason = pos["stop"], "ATR STOP"
+                elif strategy != "HYBRID" and op >= pos["target"]:
+                    exit_price, exit_reason = op, "TARGET GAP"
+                elif strategy != "HYBRID" and hi >= pos["target"]:
+                    exit_price, exit_reason = pos["target"], "ATR TARGET"
+                else:
+                    exit_price = None
+                if exit_reason and exit_reason != "NEXT-OPEN SIGNAL EXIT":
+                    pass
+                elif exit_reason == "NEXT-OPEN SIGNAL EXIT":
+                    exit_price = op
+            if exit_reason:
+                qty = pos["qty"]
+                exit_fee = qty * exit_price * fee
+                cash += qty * exit_price - exit_fee
+                gross = (exit_price - pos["entry"]) * qty
+                net = gross - pos["entry_fee"] - exit_fee
+                trades.append({
+                    "Stock": stock, "Strategy": strategy, "Factor Test": factor_mode,
+                    "Entry Date": pos["entry_date"], "Exit Date": date,
+                    "Entry Price ₹": pos["entry"], "Exit Price ₹": exit_price,
+                    "Quantity": qty, "Gross P&L ₹": gross,
+                    "Total Fees ₹": pos["entry_fee"] + exit_fee,
+                    "Net P&L ₹": net,
+                    "Return %": net / max(pos["entry"] * qty, 1) * 100,
+                    "Exit Reason": exit_reason
+                })
+                pos = None
+
+        # Entry signal is from yesterday; fill at today's open.
+        if pos is None and bool(buy.iloc[i - 1]):
+            op = safe_num(row["Open"])
+            atr = safe_num(prev["ATR"])
+            if op <= 0 or atr <= 0:
+                continue
+            stop_distance = (3 if strategy == "HYBRID" else 2) * atr
+            risk_cash = cash * risk_pct / 100
+            allocation_cash = cash * allocation_pct / 100
+            qty_risk = int(risk_cash / stop_distance)
+            qty_alloc = int(allocation_cash / (op * (1 + fee)))
+            qty_cash = int(cash / (op * (1 + fee)))
+            qty = min(qty_risk, qty_alloc, qty_cash)
+            if qty <= 0:
+                continue
+            entry_fee = qty * op * fee
+            cash -= qty * op + entry_fee
+            pos = {
+                "qty": qty, "entry": op, "entry_fee": entry_fee,
+                "entry_date": date, "stop": op - stop_distance,
+                "target": op + 2 * stop_distance,
+                "high_close": op
+            }
+
+    if pos is not None:
+        last_date = d.index[-1]
+        last_close = float(d["Close"].iloc[-1])
+        qty = pos["qty"]
+        exit_fee = qty * last_close * fee
+        cash += qty * last_close - exit_fee
+        gross = (last_close - pos["entry"]) * qty
+        net = gross - pos["entry_fee"] - exit_fee
+        trades.append({
+            "Stock": stock, "Strategy": strategy, "Factor Test": factor_mode,
+            "Entry Date": pos["entry_date"], "Exit Date": last_date,
+            "Entry Price ₹": pos["entry"], "Exit Price ₹": last_close,
+            "Quantity": qty, "Gross P&L ₹": gross,
+            "Total Fees ₹": pos["entry_fee"] + exit_fee,
+            "Net P&L ₹": net,
+            "Return %": net / max(pos["entry"] * qty, 1) * 100,
+            "Exit Reason": "END OF DATA"
+        })
+    return trades
 
 
-st.sidebar.header('Simulation settings')
-st.sidebar.info('Backtest window: latest 1 year (fixed)')
-st.sidebar.write(f'Initial simulated capital: ₹{INITIAL_CAPITAL:,.0f}')
-st.sidebar.write('Risk per trade: 1% | Max allocation: 20% | Max open positions: 4')
-st.sidebar.write('Entry: next day Open | Stop: 2 ATR | Target: 3 ATR')
-st.sidebar.write('Exit: stop / target / Close below EMA20 / 30-day time exit')
-if st.sidebar.button('REFRESH DATA'):
-    st.cache_data.clear()
-
-with st.spinner('Downloading data with indicator warm-up for seven stocks and NIFTY...'):
-    nifty=download_data('^NSEI')
-    market, errors={},{}
-    for name,symbol in STOCKS.items():
-        raw=download_data(symbol)
-        if raw.empty:
-            errors[name]='Data unavailable'
+def summarize(trades, starting_capital):
+    t = pd.DataFrame(trades)
+    if t.empty:
+        return {
+            "Trades": 0, "Wins": 0, "Losses": 0, "Win Rate %": 0.0,
+            "Net P&L ₹": 0.0, "Return on Starting Capital %": 0.0,
+            "Profit Factor": 0.0, "Average Win ₹": 0.0,
+            "Average Loss ₹": 0.0, "Max Losing Streak": 0
+        }
+    pnl = t["Net P&L ₹"]
+    wins, losses = pnl[pnl > 0], pnl[pnl < 0]
+    streak = max_streak = 0
+    for value in pnl:
+        if value < 0:
+            streak += 1
+            max_streak = max(max_streak, streak)
         else:
-            market[name]=add_indicators(raw,nifty)
+            streak = 0
+    net = float(pnl.sum())
+    return {
+        "Trades": int(len(t)),
+        "Wins": int((pnl > 0).sum()),
+        "Losses": int((pnl < 0).sum()),
+        "Win Rate %": float((pnl > 0).mean() * 100),
+        "Net P&L ₹": net,
+        "Return on Starting Capital %": net / starting_capital * 100 if starting_capital else 0,
+        "Profit Factor": pf_value(t),
+        "Average Win ₹": float(wins.mean()) if len(wins) else 0.0,
+        "Average Loss ₹": float(losses.mean()) if len(losses) else 0.0,
+        "Max Losing Streak": int(max_streak)
+    }
 
-if not market:
-    st.error('Market data could not be loaded. Please retry later.')
-    st.stop()
-st.success(f"Loaded {len(market)} of 7 stocks. Data is limited to the latest one-year daily backtest window (prior data is used only to warm up indicators).")
 
-trades,equity=run_portfolio(market)
-final_equity=float(equity.Equity.iloc[-1]) if not equity.empty else INITIAL_CAPITAL
-net_total=final_equity-INITIAL_CAPITAL
-peak=equity.Equity.cummax() if not equity.empty else pd.Series(dtype=float)
-dd=(equity.Equity/peak-1)*100 if not equity.empty else pd.Series(dtype=float)
-max_dd=float(dd.min()) if not dd.empty else 0.0
-wins=trades[trades['Net P&L']>0] if not trades.empty else pd.DataFrame()
-losses=trades[trades['Net P&L']<=0] if not trades.empty else pd.DataFrame()
-win_rate=100*len(wins)/len(trades) if len(trades) else 0.0
-gross_profit=float(wins['Net P&L'].sum()) if len(wins) else 0.0
-gross_loss=abs(float(losses['Net P&L'].sum())) if len(losses) else 0.0
-profit_factor=gross_profit/gross_loss if gross_loss>0 else (float('inf') if gross_profit>0 else 0.0)
-expectancy=float(trades['Net P&L'].mean()) if len(trades) else 0.0
-avg_win=float(wins['Net P&L'].mean()) if len(wins) else 0.0
-avg_loss=float(losses['Net P&L'].mean()) if len(losses) else 0.0
+def make_zip(tables):
+    mem = io.BytesIO()
+    with zipfile.ZipFile(mem, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, frame in tables.items():
+            z.writestr(name, frame.to_csv(index=False).encode("utf-8"))
+    mem.seek(0)
+    return mem.getvalue()
 
-st.header('1. One-year portfolio result')
-c1,c2,c3,c4=st.columns(4)
-c1.metric('Initial capital',f'₹{INITIAL_CAPITAL:,.0f}')
-c2.metric('Final equity',f'₹{final_equity:,.2f}',f'{net_total/INITIAL_CAPITAL*100:.2f}%')
-c3.metric('Closed trades',f'{len(trades)}')
-c4.metric('Win rate',f'{win_rate:.2f}%')
-c5,c6,c7,c8=st.columns(4)
-c5.metric('Net P&L',f'₹{net_total:,.2f}')
-c6.metric('Profit factor', '∞' if np.isinf(profit_factor) else f'{profit_factor:.2f}')
-c7.metric('Max drawdown',f'{max_dd:.2f}%')
-c8.metric('Expectancy / trade',f'₹{expectancy:,.2f}')
 
-st.subheader('2. Equity curve')
-if not equity.empty:
-    fig=go.Figure()
-    fig.add_trace(go.Scatter(x=equity.Date,y=equity.Equity,mode='lines',name='Portfolio equity'))
-    fig.add_hline(y=INITIAL_CAPITAL,line_dash='dash',annotation_text='Starting capital')
-    fig.update_layout(height=360,xaxis_title='Date',yaxis_title='Equity (₹)',margin=dict(l=10,r=10,t=30,b=10))
-    st.plotly_chart(fig,use_container_width=True)
+with st.sidebar:
+    st.header("Research Settings")
+    period_label = st.selectbox("Historical test period", list(PERIODS), index=0)
+    capital = st.number_input("Virtual starting capital (₹)", 10000, 10000000, 100000, 5000)
+    risk_pct = st.select_slider("Virtual risk budget (%)", options=[0.5, 1.0, 1.5, 2.0], value=1.0)
+    allocation_pct = st.slider("Maximum allocation per stock (%)", 5, 50, 20, 5)
+    cost_bps = st.select_slider("Estimated cost (BPS per side)", options=[0, 10, 20, 30], value=10)
+    strategy = st.selectbox("Strategy", STRATEGIES, index=1)
+    run = st.button("RUN HISTORICAL RESEARCH", type="primary", use_container_width=True)
+    st.caption("No broker link, live order placement or real-money execution.")
 
-st.subheader('3. Win/loss quality')
-a,b,c=st.columns(3)
-a.metric('Average winning trade',f'₹{avg_win:,.2f}')
-b.metric('Average losing trade',f'₹{avg_loss:,.2f}')
-c.metric('Average win / average loss',f'{avg_win/abs(avg_loss):.2f}' if avg_loss<0 else 'N/A')
-st.caption('Win rate alone does not establish profitability. Review average win/loss, profit factor, expectancy, drawdown, and the actual trade list together.')
+st.info(
+    "Reconstructed from the available 11.16 source. It is not a verified copy of the missing 11.15 file. "
+    "The 1-year test fetches extra warm-up history for EMA200, then measures only the selected period."
+)
 
-st.header('4. Trade history')
-if trades.empty:
-    st.warning('No completed trades were generated by the current entry rules in the available one-year data. Do not loosen rules without testing the reason.')
+if run:
+    all_data = {}
+    errors = {}
+    bar = st.progress(0)
+    for i, (stock, symbol) in enumerate(STOCKS.items(), start=1):
+        try:
+            frame = load_stock(symbol, PERIODS[period_label])
+            if frame.empty:
+                errors[stock] = "Insufficient or unavailable daily data"
+            else:
+                all_data[stock] = frame
+        except Exception as exc:
+            errors[stock] = str(exc)[:160]
+        bar.progress(i / len(STOCKS))
+
+    if not all_data:
+        st.error("No historical data loaded. Check the app logs or retry later.")
+    else:
+        per_stock_capital = capital / len(all_data)
+        summary_rows, trade_rows, factor_rows = [], [], []
+        progress = st.progress(0)
+        total = len(STRATEGIES) * len(FACTOR_MODES)
+        done = 0
+
+        for strat in STRATEGIES:
+            for factor in FACTOR_MODES:
+                current = []
+                for stock, frame in all_data.items():
+                    current.extend(backtest_stock(
+                        stock, frame, strat, factor, per_stock_capital,
+                        risk_pct, allocation_pct, cost_bps
+                    ))
+                metrics = summarize(current, capital)
+                summary_rows.append({"Strategy": strat, "Factor Test": factor, **metrics})
+                for item in current:
+                    trade_rows.append(item)
+                done += 1
+                progress.progress(done / total)
+
+        summary_df = pd.DataFrame(summary_rows)
+        trades_df = pd.DataFrame(trade_rows)
+        selected = summary_df[summary_df["Strategy"] == strategy].copy()
+        factor_impact = selected[[
+            "Factor Test", "Trades", "Win Rate %", "Net P&L ₹",
+            "Return on Starting Capital %", "Profit Factor",
+            "Average Win ₹", "Average Loss ₹", "Max Losing Streak"
+        ]].copy()
+        baseline = safe_num(
+            selected.loc[selected["Factor Test"] == "BASELINE", "Net P&L ₹"].iloc[0]
+        )
+        factor_impact["P&L Difference vs Baseline ₹"] = factor_impact["Net P&L ₹"] - baseline
+
+        st.session_state["kj1129"] = {
+            "settings": {
+                "Version": "11.29", "Period": period_label, "Strategy": strategy,
+                "Virtual Capital ₹": capital, "Risk Budget %": risk_pct,
+                "Allocation Cap %": allocation_pct, "Cost BPS/side": cost_bps,
+                "Stocks Loaded": ", ".join(all_data.keys())
+            },
+            "summary": summary_df, "factor_impact": factor_impact,
+            "trades": trades_df, "errors": errors
+        }
+
+state = st.session_state.get("kj1129")
+if state:
+    st.divider()
+    st.subheader("1. Research Settings")
+    st.json(state["settings"])
+
+    st.subheader("2. OLD vs NEW vs HYBRID — All Factor Tests")
+    st.dataframe(state["summary"].round(2), use_container_width=True, hide_index=True)
+
+    st.subheader(f"3. Factor Impact — {state['settings']['Strategy']}")
+    st.caption("Compare each filter with BASELINE. Filters may reduce trades; higher win rate alone is not proof of improvement.")
+    st.dataframe(state["factor_impact"].round(2), use_container_width=True, hide_index=True)
+
+    chart = go.Figure()
+    chart.add_trace(go.Bar(
+        x=state["factor_impact"]["Factor Test"],
+        y=state["factor_impact"]["Net P&L ₹"],
+        name="Net simulated P&L"
+    ))
+    chart.update_layout(title="Factor Test — Net Simulated P&L", xaxis_title="Test", yaxis_title="₹", height=360)
+    st.plotly_chart(chart, use_container_width=True)
+
+    st.subheader("4. Completed Trade History")
+    st.dataframe(state["trades"].round(2), use_container_width=True, hide_index=True)
+
+    if state["errors"]:
+        st.subheader("Data Warnings")
+        for stock, message in state["errors"].items():
+            st.warning(f"{stock}: {message}")
+
+    tables = {
+        "strategy_factor_summary.csv": state["summary"],
+        "factor_impact_selected_strategy.csv": state["factor_impact"],
+        "completed_trade_history.csv": state["trades"],
+    }
+    st.download_button(
+        "📦 Download all research reports (ZIP)",
+        data=make_zip(tables),
+        file_name="KJ_AI_Trader_11_29_Reports.zip",
+        mime="application/zip",
+        type="primary",
+        use_container_width=True
+    )
+    st.download_button(
+        "Download complete trade history (CSV)",
+        data=state["trades"].to_csv(index=False).encode("utf-8"),
+        file_name="KJ_AI_Trader_11_29_Trade_History.csv",
+        mime="text/csv",
+        use_container_width=True
+    )
 else:
-    st.dataframe(trades.sort_values('Entry date',ascending=False),use_container_width=True,hide_index=True)
-    csv=trades.to_csv(index=False).encode('utf-8')
-    st.download_button('Download trade history CSV',csv,'kj_ai_trader_11_28_trades.csv','text/csv')
+    st.info("Select settings in the sidebar and press RUN HISTORICAL RESEARCH.")
 
-st.header('5. Stock-wise research snapshot')
-rows=[]
-for name,d in market.items():
-    r=d.iloc[-1]
-    rows.append({'Stock':name,'Latest date':d.index[-1].date(),'Close':round(float(r.Close),2),
-                 'Research score /100':int(r.SCORE) if pd.notna(r.SCORE) else 0,
-                 'RSI':round(float(r.RSI),2) if pd.notna(r.RSI) else np.nan,
-                 'RVOL':round(float(r.RVOL),2) if pd.notna(r.RVOL) else np.nan,
-                 'ADX':round(float(r.ADX),2) if pd.notna(r.ADX) else np.nan,
-                 'ATR %':round(float(r.ATR_PCT),2) if pd.notna(r.ATR_PCT) else np.nan})
-st.dataframe(pd.DataFrame(rows),use_container_width=True,hide_index=True)
+# Source-code download is available inside the app itself.
+try:
+    with open(__file__, "rb") as source_file:
+        source_bytes = source_file.read()
+    st.sidebar.download_button(
+        "⬇️ Download 11.29 Python Source Code",
+        data=source_bytes,
+        file_name="KJ_AI_Trader_11_29_app.py",
+        mime="text/x-python",
+        use_container_width=True
+    )
+except Exception:
+    st.sidebar.caption("Source download button appears after deployment.")
 
-st.header('6. Backtest assumptions and limitations')
-st.markdown('''
-- The measured backtest is the latest one year. An earlier data buffer is used only to warm up EMA200 and other indicators; trades and performance are counted only inside the one-year window.
-- Daily candles only; no intraday execution or opening-range simulation.
-- Entry signal is known after a completed daily candle and is executed at the next available session Open.
-- Stop distance is 2 × prior-day ATR; target is 3 × that distance. If both are touched in one candle, stop-loss is assumed first (conservative ordering).
-- Exit also occurs on a completed Close below EMA20 or after 30 calendar days.
-- Maximum four simultaneous positions; risk budget is 1% of available cash per entry; allocation is capped at 20% of initial capital per position.
-- Estimated transaction cost is 10 basis points on each side. This is a simplified estimate, not exact Indian broker charges, taxes, slippage, or exchange fees.
-- Yahoo Finance data can be incomplete or revised. One-year history may not include enough market regimes to establish robustness.
-- This is an educational historical simulation, not a live signal, forecast, or recommendation to trade.
-''')
-if errors:
-    st.warning('Stocks with missing data: '+', '.join(errors.keys()))
+st.divider()
+st.caption(
+    "Educational historical simulation only. No broker integration or live orders. "
+    "Daily signals are evaluated on the prior completed bar and filled at the next open. "
+    "VWAP20 is a rolling daily volume-weighted typical-price proxy, not intraday VWAP. "
+    "ADX filter threshold is a research hypothesis (18), not a proven edge. "
+    "Costs are simplified BPS estimates; taxes, slippage, liquidity, data errors and "
+    "execution differences are not fully modeled. Historical results do not predict future results."
+)
