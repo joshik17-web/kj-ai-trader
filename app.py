@@ -73,8 +73,7 @@ def run_simulation():
             if stock in positions:
                 continue
 
-            if len(positions) >= max_positions:
-                break
+            
 
             series = data[stock]
             window = series[i-10:i]
