@@ -1,579 +1,443 @@
 import io
+import time
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 import yfinance as yf
+import requests
 
-# ============================================================
-# KJ AI TRADER 11.30
-# Historical research and virtual simulation only.
-# ============================================================
+st.set_page_config(page_title="KJ AI Trader 11.31 | Fibonacci Research", page_icon="📐", layout="wide")
+st.title("📐 KJ AI Trader 11.31 — Fibonacci Positional Research")
+st.caption("Historical educational simulation only | Nifty LargeMidcap 250 | No live orders")
 
-st.set_page_config(page_title="KJ AI Trader 11.30", page_icon="📊", layout="wide")
-st.title("📊 KJ AI Trader 11.30")
-st.caption("Historical research & virtual simulation only | No broker orders")
-
-VERSION = "11.30"
-STOCKS = {
-    "RELIANCE": "RELIANCE.NS",
-    "LT": "LT.NS",
-    "HDFCBANK": "HDFCBANK.NS",
-    "SBIN": "SBIN.NS",
-    "TCS": "TCS.NS",
-    "BHARTIARTL": "BHARTIARTL.NS",
-    "SUNPHARMA": "SUNPHARMA.NS",
-}
-PERIODS = {"1 Year": "1y", "2 Years": "2y", "5 Years": "5y", "10 Years": "10y"}
-STRATEGIES = ["OLD", "NEW", "HYBRID"]
-FACTOR_MODES = ["BASELINE", "BASE + VWAP", "BASE + ADX", "BASE + VWAP + ADX"]
+UNIVERSE_URLS = [
+    "https://nsearchives.nseindia.com/content/indices/ind_niftylargemidcap250list.csv",
+    "https://www.niftyindices.com/IndexConstituent/ind_niftylargemidcap250_list.csv",
+]
+LOOKBACK_DAYS = 430
+PIVOT = 5
+FIB = 0.786
 
 
-# --------------------------- Utilities ---------------------------
-
-def safe_num(value, default=0.0):
-    """Convert scalar-like input to a finite float without raising."""
-    try:
-        if value is None:
-            return float(default)
-        if isinstance(value, (pd.Series, pd.DataFrame, np.ndarray, list, tuple)):
-            arr = np.asarray(value).reshape(-1)
-            if len(arr) != 1:
-                return float(default)
-            value = arr[0]
-        result = float(value)
-        return result if np.isfinite(result) else float(default)
-    except (TypeError, ValueError, OverflowError):
-        return float(default)
-
-
-def safe_int(value, default=0):
-    try:
-        return int(round(safe_num(value, default)))
-    except Exception:
-        return int(default)
-
-
-def money(value):
-    return f"₹{safe_num(value):,.2f}"
-
-
-def profit_factor(trades):
-    if trades is None or len(trades) == 0:
-        return 0.0
-    pnl = pd.to_numeric(trades.get("Net PnL", pd.Series(dtype=float)), errors="coerce").fillna(0)
-    gains = float(pnl[pnl > 0].sum())
-    losses = abs(float(pnl[pnl < 0].sum()))
-    if losses == 0:
-        return float("inf") if gains > 0 else 0.0
-    return gains / losses
-
-
-def max_losing_streak(trades):
-    if trades is None or trades.empty:
-        return 0
-    t = trades.copy()
-    if "Exit Date" in t.columns:
-        t["Exit Date"] = pd.to_datetime(t["Exit Date"], errors="coerce")
-        t = t.sort_values(["Exit Date", "Stock"], na_position="last")
-    pnl = pd.to_numeric(t.get("Net PnL", pd.Series(dtype=float)), errors="coerce").fillna(0)
-    current = best = 0
-    for value in pnl:
-        if value < 0:
-            current += 1
-            best = max(best, current)
-        elif value > 0:
-            current = 0
-    return best
-
-
-def max_drawdown_from_trade_pnl(trades, starting_capital):
-    if trades is None or trades.empty:
-        return 0.0
-    t = trades.copy()
-    t["Exit Date"] = pd.to_datetime(t["Exit Date"], errors="coerce")
-    t = t.sort_values(["Exit Date", "Stock"], na_position="last")
-    pnl = pd.to_numeric(t["Net PnL"], errors="coerce").fillna(0)
-    equity = float(starting_capital) + pnl.cumsum()
-    peak = equity.cummax().clip(lower=1e-9)
-    dd = (equity / peak) - 1.0
-    return float(dd.min() * 100.0) if len(dd) else 0.0
-
-
-def summarize(trades, starting_capital):
-    if trades is None or trades.empty:
-        return {
-            "Trades": 0, "Wins": 0, "Losses": 0, "Win Rate %": 0.0,
-            "Net PnL": 0.0, "Return %": 0.0, "Profit Factor": 0.0,
-            "Avg Win": 0.0, "Avg Loss": 0.0, "Max Losing Streak": 0,
-            "Trade-sequence Max DD %": 0.0,
-        }
-    t = trades.copy()
-    pnl = pd.to_numeric(t["Net PnL"], errors="coerce").fillna(0)
-    wins = pnl[pnl > 0]
-    losses = pnl[pnl < 0]
-    total = float(pnl.sum())
-    pf = profit_factor(t)
-    return {
-        "Trades": int(len(t)),
-        "Wins": int((pnl > 0).sum()),
-        "Losses": int((pnl < 0).sum()),
-        "Win Rate %": float((pnl > 0).mean() * 100),
-        "Net PnL": total,
-        "Return %": (total / starting_capital * 100) if starting_capital else 0.0,
-        "Profit Factor": pf,
-        "Avg Win": float(wins.mean()) if len(wins) else 0.0,
-        "Avg Loss": float(losses.mean()) if len(losses) else 0.0,
-        "Max Losing Streak": max_losing_streak(t),
-        "Trade-sequence Max DD %": max_drawdown_from_trade_pnl(t, starting_capital),
+def fetch_universe():
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+        "Accept": "text/csv,*/*",
+        "Referer": "https://www.niftyindices.com/",
     }
+    errors = []
+    for url in UNIVERSE_URLS:
+        try:
+            response = requests.get(url, headers=headers, timeout=20)
+            response.raise_for_status()
+            frame = pd.read_csv(io.StringIO(response.text))
+            symbol_col = next((c for c in frame.columns if str(c).strip().lower() == "symbol"), None)
+            if symbol_col is None:
+                raise ValueError("CSV mein Symbol column nahi mila.")
+            symbols = (
+                frame[symbol_col].astype(str).str.strip()
+                .replace({"": np.nan, "nan": np.nan})
+                .dropna().drop_duplicates().tolist()
+            )
+            if len(symbols) < 200:
+                raise ValueError(f"Constituent list incomplete: {len(symbols)} symbols.")
+            return symbols, url
+        except Exception as exc:
+            errors.append(f"{url}: {str(exc)[:160]}")
+    raise RuntimeError("NSE index constituent list download nahi hui. " + " | ".join(errors))
 
 
-# --------------------------- Indicators ---------------------------
-
-def add_indicators(raw):
-    d = raw.copy()
-    for col in ["Open", "High", "Low", "Close", "Volume"]:
-        d[col] = pd.to_numeric(d[col], errors="coerce")
-    d = d.dropna(subset=["Open", "High", "Low", "Close", "Volume"])
-    d = d[(d["Close"] > 0) & (d["Volume"] >= 0)].copy()
-
-    d["EMA20"] = d["Close"].ewm(span=20, adjust=False).mean()
-    d["EMA50"] = d["Close"].ewm(span=50, adjust=False).mean()
-    d["EMA200"] = d["Close"].ewm(span=200, adjust=False).mean()
-
-    delta = d["Close"].diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    avg_loss = loss.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    d["RSI"] = 100 - (100 / (1 + rs))
-    # A zero average loss means RSI is 100, not missing.
-    d.loc[(avg_loss == 0) & avg_gain.notna(), "RSI"] = 100.0
-    d.loc[(avg_gain == 0) & (avg_loss > 0), "RSI"] = 0.0
-
-    prev_close = d["Close"].shift(1)
-    tr = pd.concat([
-        d["High"] - d["Low"],
-        (d["High"] - prev_close).abs(),
-        (d["Low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    d["ATR"] = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-
-    vol_mean = d["Volume"].rolling(20, min_periods=10).mean()
-    d["VolumeRatio"] = d["Volume"] / vol_mean.replace(0, np.nan)
-    d["EMA50_Rising"] = d["EMA50"] > d["EMA50"].shift(5)
-
-    typical = (d["High"] + d["Low"] + d["Close"]) / 3
-    rolling_vol = d["Volume"].rolling(20, min_periods=10).sum()
-    d["VWAP20"] = (typical * d["Volume"]).rolling(20, min_periods=10).sum() / rolling_vol.replace(0, np.nan)
-
-    up_move = d["High"].diff()
-    down_move = -d["Low"].diff()
-    plus_dm = pd.Series(np.where((up_move > down_move) & (up_move > 0), up_move, 0.0), index=d.index)
-    minus_dm = pd.Series(np.where((down_move > up_move) & (down_move > 0), down_move, 0.0), index=d.index)
-    atr_for_di = tr.ewm(alpha=1/14, adjust=False, min_periods=14).mean().replace(0, np.nan)
-    plus_di = 100 * plus_dm.ewm(alpha=1/14, adjust=False, min_periods=14).mean() / atr_for_di
-    minus_di = 100 * minus_dm.ewm(alpha=1/14, adjust=False, min_periods=14).mean() / atr_for_di
-    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    d["ADX"] = dx.ewm(alpha=1/14, adjust=False, min_periods=14).mean()
-
-    d = d.replace([np.inf, -np.inf], np.nan)
-    required = ["EMA20", "EMA50", "EMA200", "RSI", "ATR", "VolumeRatio", "VWAP20", "ADX"]
-    return d.dropna(subset=required).copy()
+def normalize_download(raw, ticker):
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    df = raw.copy()
+    if isinstance(df.columns, pd.MultiIndex):
+        # yfinance may return either (Price, Ticker) or (Ticker, Price).
+        if ticker in df.columns.get_level_values(-1):
+            df = df.xs(ticker, axis=1, level=-1, drop_level=True)
+        elif ticker in df.columns.get_level_values(0):
+            df = df[ticker]
+        else:
+            df.columns = df.columns.get_level_values(0)
+    needed = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(c in df.columns for c in needed):
+        return pd.DataFrame()
+    df = df[needed].copy()
+    for c in needed:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+    df = df[(df["Close"] > 0) & (df["Volume"] >= 0)]
+    df.index = pd.to_datetime(df.index).tz_localize(None) if getattr(df.index, "tz", None) else pd.to_datetime(df.index)
+    return df[~df.index.duplicated(keep="last")].sort_index()
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_stock(symbol, selected_period):
-    period_map = {"1y": "2y", "2y": "3y", "5y": "6y", "10y": "max"}
-    fetch_period = period_map.get(selected_period, "max")
-    raw = yf.download(
-        symbol, period=fetch_period, interval="1d",
-        auto_adjust=True, progress=False, threads=False
-    )
-    if raw is None or raw.empty:
-        raise ValueError("Yahoo Finance returned no data.")
-    if isinstance(raw.columns, pd.MultiIndex):
-        # yfinance may return (Price, Ticker) or (Ticker, Price).
-        if "Close" in raw.columns.get_level_values(0):
-            raw.columns = raw.columns.get_level_values(0)
-        else:
-            raw.columns = raw.columns.get_level_values(-1)
-    raw.columns = [str(c).title() for c in raw.columns]
-    needed = ["Open", "High", "Low", "Close", "Volume"]
-    missing = [c for c in needed if c not in raw.columns]
-    if missing:
-        raise ValueError("Missing columns: " + ", ".join(missing))
-    raw = raw[needed].copy()
-    raw.index = pd.to_datetime(raw.index)
-    if getattr(raw.index, "tz", None) is not None:
-        raw.index = raw.index.tz_localize(None)
-    raw = raw[~raw.index.duplicated(keep="last")].sort_index()
-    if len(raw) < 230:
-        raise ValueError(f"Insufficient history: only {len(raw)} daily rows.")
-    d = add_indicators(raw)
-    years = {"1y": 1, "2y": 2, "5y": 5, "10y": 10}.get(selected_period, 1)
-    cutoff = d.index.max() - pd.DateOffset(years=years)
-    d = d[d.index >= cutoff].copy()
-    if len(d) < 30:
-        raise ValueError("Not enough indicator-ready rows in selected period.")
-    return d
+def download_market_data(symbols, period="2y"):
+    result = {}
+    errors = {}
+    tickers = [f"{s}.NS" for s in symbols]
+    # Chunked downloads reduce the chance of Yahoo request failures.
+    for start in range(0, len(tickers), 25):
+        chunk = tickers[start:start + 25]
+        try:
+            raw = yf.download(
+                tickers=chunk,
+                period=period,
+                interval="1d",
+                auto_adjust=True,
+                group_by="ticker",
+                progress=False,
+                threads=True,
+                timeout=25,
+            )
+            for symbol, ticker in zip(symbols[start:start + 25], chunk):
+                try:
+                    df = normalize_download(raw, ticker)
+                    if len(df) >= 230:
+                        result[symbol] = df
+                    else:
+                        errors[symbol] = f"Insufficient daily history ({len(df)} rows)."
+                except Exception as exc:
+                    errors[symbol] = str(exc)[:150]
+        except Exception as exc:
+            for symbol in symbols[start:start + 25]:
+                errors[symbol] = f"Yahoo batch error: {str(exc)[:120]}"
+        time.sleep(0.15)
+    return result, errors
 
 
-# --------------------------- Signal logic ---------------------------
-
-def signal_series(d, strategy, factor_mode):
-    close = d["Close"]
-    below20 = close < d["EMA20"]
-    two_below20 = below20 & below20.shift(1).fillna(False)
-
-    trend_buy = (
-        (close > d["EMA200"]) &
-        (close > d["EMA50"]) &
-        (d["EMA20"] > d["EMA50"]) &
-        (d["EMA50"] > d["EMA200"]) &
-        d["EMA50_Rising"] &
-        d["RSI"].between(52, 67) &
-        (d["VolumeRatio"] >= 0.9)
-    )
-
-    if strategy == "OLD":
-        buy = (
-            (close > d["EMA200"]) &
-            (d["EMA20"] > d["EMA50"]) &
-            (d["EMA50"] > d["EMA200"]) &
-            d["RSI"].between(50, 68) &
-            (d["VolumeRatio"] >= 0.8)
-        )
-        sell = below20 | (d["RSI"] < 45)
-    elif strategy == "NEW":
-        buy = trend_buy
-        sell = two_below20 | (d["RSI"] < 42)
-    else:  # HYBRID
-        buy = trend_buy
-        sell = (close < d["EMA50"]) | two_below20 | (d["RSI"] < 40)
-
-    if "VWAP" in factor_mode:
-        buy = buy & (close > d["VWAP20"])
-    if "ADX" in factor_mode:
-        buy = buy & (d["ADX"] >= 18)
-
-    return buy.fillna(False), sell.fillna(False)
+def pivot_flags(df, width=5):
+    # A pivot at date t is not usable until width later sessions have closed.
+    high = df["High"]
+    low = df["Low"]
+    n = len(df)
+    ph = np.zeros(n, dtype=bool)
+    pl = np.zeros(n, dtype=bool)
+    for i in range(width, n - width):
+        hwin = high.iloc[i-width:i+width+1]
+        lwin = low.iloc[i-width:i+width+1]
+        ph[i] = (high.iloc[i] == hwin.max()) and (int((hwin == high.iloc[i]).sum()) == 1)
+        pl[i] = (low.iloc[i] == lwin.min()) and (int((lwin == low.iloc[i]).sum()) == 1)
+    return ph, pl
 
 
-# --------------------------- Backtest engine ---------------------------
+def simulate_symbol(symbol, source, start_date, end_date, min_turnover_cr):
+    df = source.copy()
+    df["Turnover"] = df["Close"] * df["Volume"]
+    df["AvgTurnover20"] = df["Turnover"].rolling(20, min_periods=20).mean()
+    ph, pl = pivot_flags(df, PIVOT)
 
-def backtest_stock(stock, d, strategy, factor_mode, capital,
-                   risk_pct, allocation_pct, cost_bps):
-    capital = max(0.0, safe_num(capital))
-    risk_pct = max(0.0, safe_num(risk_pct))
-    allocation_pct = max(0.0, safe_num(allocation_pct))
-    fee_rate = max(0.0, safe_num(cost_bps)) / 10000.0
-
-    buy_sig, sell_sig = signal_series(d, strategy, factor_mode)
-    cash = capital
+    last_pivot_low = None
+    last_pivot_high = None
     position = None
     trades = []
+    daily_rows = []
+    start_ts = pd.Timestamp(start_date)
+    end_ts = pd.Timestamp(end_date)
 
-    for i in range(1, len(d)):
-        prev = d.iloc[i - 1]
-        bar = d.iloc[i]
-        date = d.index[i]
-        exit_price = None
-        exit_reason = None
+    for i in range(len(df)):
+        # A pivot from PIVOT bars ago is confirmed only today.
+        confirmed_idx = i - PIVOT
+        if confirmed_idx >= PIVOT and ph[confirmed_idx]:
+            if last_pivot_low is not None and confirmed_idx > last_pivot_low["idx"]:
+                last_pivot_high = {
+                    "idx": confirmed_idx,
+                    "date": df.index[confirmed_idx],
+                    "price": float(df["High"].iloc[confirmed_idx]),
+                }
+        if confirmed_idx >= PIVOT and pl[confirmed_idx]:
+            last_pivot_low = {
+                "idx": confirmed_idx,
+                "date": df.index[confirmed_idx],
+                "price": float(df["Low"].iloc[confirmed_idx]),
+            }
+            if last_pivot_high is not None and last_pivot_high["idx"] <= confirmed_idx:
+                last_pivot_high = None
 
-        if position is not None:
-            qty = safe_num(position.get("qty"))
-            entry_price = safe_num(position.get("entry_price"))
-            stop_price = safe_num(position.get("stop"))
-            target_price = safe_num(position.get("target"))
-            prev_sell = bool(sell_sig.iloc[i - 1])
+        date = df.index[i]
+        row = df.iloc[i]
+        if date < start_ts or date > end_ts:
+            continue
 
-            # Stop/target gap checks take precedence over signal exits.
-            if safe_num(bar["Open"]) <= stop_price:
-                exit_price, exit_reason = safe_num(bar["Open"]), "STOP GAP"
-            elif strategy != "HYBRID" and safe_num(bar["Open"]) >= target_price:
-                exit_price, exit_reason = safe_num(bar["Open"]), "TARGET GAP"
-            elif safe_num(bar["Low"]) <= stop_price:
-                exit_price, exit_reason = stop_price, "STOP"
-            elif strategy != "HYBRID" and safe_num(bar["High"]) >= target_price:
-                exit_price, exit_reason = target_price, "TARGET"
-            elif prev_sell:
-                exit_price, exit_reason = safe_num(bar["Open"]), "SIGNAL EXIT"
-            elif strategy == "HYBRID":
-                prev_close = safe_num(prev["Close"])
-                prev_atr = safe_num(prev["ATR"])
-                candidate = prev_close - (3.0 * prev_atr)
-                position["stop"] = max(stop_price, candidate)
-
-            if exit_price is not None and qty > 0:
-                exit_price = max(0.0, safe_num(exit_price))
-                gross_pnl = (exit_price - entry_price) * qty
-                entry_fee = safe_num(position.get("entry_fee"))
-                exit_fee = qty * exit_price * fee_rate
-                net_pnl = gross_pnl - entry_fee - exit_fee
-                cash += qty * exit_price - exit_fee
+        # Existing position: target is checked only from the session after entry.
+        if position is not None and i > position["entry_idx"]:
+            if float(row["High"]) >= position["target"]:
+                exit_price = position["target"]
+                pnl = exit_price - position["entry_price"]
                 trades.append({
-                    "Stock": stock,
-                    "Strategy": strategy,
-                    "Factor": factor_mode,
-                    "Entry Date": position["entry_date"],
-                    "Exit Date": date,
-                    "Entry Price": entry_price,
-                    "Exit Price": exit_price,
-                    "Quantity": qty,
-                    "Gross PnL": gross_pnl,
-                    "Entry Fee": entry_fee,
-                    "Exit Fee": exit_fee,
-                    "Net PnL": net_pnl,
-                    "Exit Reason": exit_reason,
-                    "Status": "Closed",
+                    "Stock": symbol,
+                    "Entry Date": position["entry_date"].date().isoformat(),
+                    "Entry Price": round(position["entry_price"], 2),
+                    "Exit Date": date.date().isoformat(),
+                    "Exit Price": round(exit_price, 2),
+                    "Target (Prior Swing High)": round(position["target"], 2),
+                    "Swing Low": round(position["swing_low"], 2),
+                    "Swing High": round(position["swing_high"], 2),
+                    "Fibonacci 78.6%": round(position["fib_level"], 2),
+                    "Average Turnover ₹Cr": round(position["avg_turnover_cr"], 2),
+                    "P&L per share": round(pnl, 2),
+                    "P&L %": round((pnl / position["entry_price"]) * 100, 2),
+                    "Status": "TARGET EXIT",
                 })
                 position = None
 
-        if position is None and bool(buy_sig.iloc[i - 1]):
-            entry_price = safe_num(bar["Open"])
-            atr = safe_num(prev["ATR"])
-            if entry_price > 0 and atr > 0 and cash > 0:
-                stop_distance = (3.0 if strategy == "HYBRID" else 2.0) * atr
-                stop_price = max(0.01, entry_price - stop_distance)
-                risk_amount = capital * (risk_pct / 100.0)
-                max_risk_qty = int(risk_amount / stop_distance) if stop_distance > 0 else 0
-                allocation_cash = capital * (allocation_pct / 100.0)
-                max_alloc_qty = int(allocation_cash / entry_price) if entry_price > 0 else 0
-                affordable_qty = int(cash / (entry_price * (1 + fee_rate))) if entry_price > 0 else 0
-                qty = max(0, min(max_risk_qty, max_alloc_qty, affordable_qty))
-                if qty > 0:
-                    entry_notional = qty * entry_price
-                    entry_fee = entry_notional * fee_rate
-                    cash -= entry_notional + entry_fee
+        # Entry can only be opened after a confirmed low -> high swing pair.
+        if position is None and last_pivot_low and last_pivot_high:
+            low_price = last_pivot_low["price"]
+            high_price = last_pivot_high["price"]
+            swing_range = high_price - low_price
+            if swing_range > 0 and high_price > low_price:
+                fib_level = high_price - (swing_range * FIB)
+                avg_turnover = row["AvgTurnover20"]
+                liquid = pd.notna(avg_turnover) and avg_turnover >= min_turnover_cr * 1e7
+                # Only a downward touch is eligible. Entry is at the level,
+                # except a gap below the level is filled at the worse opening price.
+                touched = float(row["Low"]) <= fib_level and float(row["Close"]) < high_price
+                if liquid and touched and date >= start_ts:
+                    entry_price = min(float(row["Open"]), fib_level) if float(row["Open"]) < fib_level else fib_level
+                    # Do not permit a same-session target exit; daily OHLC cannot reveal event order.
                     position = {
+                        "entry_idx": i,
                         "entry_date": date,
                         "entry_price": entry_price,
-                        "qty": qty,
-                        "entry_fee": entry_fee,
-                        "stop": stop_price,
-                        "target": entry_price + (2.0 * stop_distance),
+                        "target": high_price,
+                        "swing_low": low_price,
+                        "swing_high": high_price,
+                        "fib_level": fib_level,
+                        "avg_turnover_cr": avg_turnover / 1e7,
                     }
+                    trades.append({
+                        "Stock": symbol,
+                        "Entry Date": date.date().isoformat(),
+                        "Entry Price": round(entry_price, 2),
+                        "Exit Date": "",
+                        "Exit Price": np.nan,
+                        "Target (Prior Swing High)": round(high_price, 2),
+                        "Swing Low": round(low_price, 2),
+                        "Swing High": round(high_price, 2),
+                        "Fibonacci 78.6%": round(fib_level, 2),
+                        "Average Turnover ₹Cr": round(avg_turnover / 1e7, 2),
+                        "P&L per share": np.nan,
+                        "P&L %": np.nan,
+                        "Status": "OPEN",
+                    })
 
-    # Mark remaining open position to market; do not disguise it as a closed trade.
+        if position is not None:
+            running = float(row["Close"]) - position["entry_price"]
+            daily_rows.append({
+                "Date": date,
+                "Stock": symbol,
+                "Close": float(row["Close"]),
+                "Entry Price": position["entry_price"],
+                "Target": position["target"],
+                "Running P&L per share": running,
+                "Running P&L %": running / position["entry_price"] * 100,
+            })
+
     open_position = None
-    if position is not None and len(d):
-        last_date = d.index[-1]
-        last_close = safe_num(d.iloc[-1]["Close"])
-        qty = safe_num(position["qty"])
-        entry_price = safe_num(position["entry_price"])
-        entry_fee = safe_num(position["entry_fee"])
-        estimated_exit_fee = qty * last_close * fee_rate
-        unrealized_gross = (last_close - entry_price) * qty
-        unrealized_net = unrealized_gross - entry_fee - estimated_exit_fee
+    if position is not None:
+        last_date = df.index[-1]
+        last_close = float(df["Close"].iloc[-1])
+        running = last_close - position["entry_price"]
         open_position = {
-            "Stock": stock,
-            "Strategy": strategy,
-            "Factor": factor_mode,
-            "Entry Date": position["entry_date"],
-            "Mark Date": last_date,
-            "Entry Price": entry_price,
-            "Mark Price": last_close,
-            "Quantity": qty,
-            "Unrealized Gross PnL": unrealized_gross,
-            "Estimated Entry Fee": entry_fee,
-            "Estimated Exit Fee": estimated_exit_fee,
-            "Unrealized Net PnL": unrealized_net,
-            "Status": "OPEN - MARK TO MARKET",
+            "Stock": symbol,
+            "Entry Date": position["entry_date"].date().isoformat(),
+            "Entry Price": round(position["entry_price"], 2),
+            "Last Date": last_date.date().isoformat(),
+            "Last Close": round(last_close, 2),
+            "Target": round(position["target"], 2),
+            "Running P&L per share": round(running, 2),
+            "Running P&L %": round(running / position["entry_price"] * 100, 2),
+            "Average Turnover ₹Cr": round(position["avg_turnover_cr"], 2),
         }
 
-    return pd.DataFrame(trades), open_position
+    trade_df = pd.DataFrame(trades)
+    if not trade_df.empty:
+        trade_df = trade_df[(trade_df["Entry Date"] >= start_ts.date().isoformat()) &
+                            (trade_df["Entry Date"] <= end_ts.date().isoformat())].copy()
+    return trade_df, open_position
 
 
-# --------------------------- Report builders ---------------------------
+def make_zip(summary, entries, open_df, errors, settings):
+    mem = io.BytesIO()
+    with zipfile.ZipFile(mem, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, frame in [
+            ("summary.csv", summary),
+            ("all_entries_and_exits.csv", entries),
+            ("open_positions.csv", open_df),
+            ("data_warnings.csv", pd.DataFrame([{"Stock": k, "Warning": v} for k, v in errors.items()])),
+        ]:
+            z.writestr(name, frame.to_csv(index=False).encode("utf-8-sig"))
+        z.writestr("settings.txt", settings)
+        z.writestr("README.txt",
+                   "KJ AI Trader 11.31 Fibonacci positional historical simulation. "
+                   "No stop-loss is applied by design in this experiment. "
+                   "Open P&L is marked to the last available close. "
+                   "Current constituents create survivorship bias for historical universe tests. "
+                   "Yahoo Finance data, adjusted prices, liquidity and execution may be incomplete. "
+                   "Not a live signal or investment recommendation.")
+    mem.seek(0)
+    return mem.getvalue()
 
-def build_zip(tables):
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for name, frame in tables.items():
-            if isinstance(frame, pd.DataFrame):
-                zf.writestr(f"{name}.csv", frame.to_csv(index=False).encode("utf-8-sig"))
-    buffer.seek(0)
-    return buffer.getvalue()
 
+st.sidebar.header("Research Settings")
+period_days = st.sidebar.selectbox("Research window", [("1 Year", 365), ("2 Years", 730)], index=0, format_func=lambda x: x[0])
+min_turnover_cr = st.sidebar.number_input("Minimum 20-day average traded value (₹ crore/day)", min_value=1.0, max_value=100.0, value=5.0, step=1.0)
+run = st.sidebar.button("RUN FIBONACCI 250-STOCK RESEARCH", type="primary", use_container_width=True)
+st.sidebar.caption("78.6% retracement | Prior swing high target | No stop-loss in this isolated historical experiment")
 
-# --------------------------- Sidebar ---------------------------
-
-with st.sidebar:
-    st.header("Research Settings")
-    period_label = st.selectbox("Historical period", list(PERIODS.keys()), index=0)
-    period = PERIODS[period_label]
-    starting_capital = st.number_input("Virtual starting capital (₹)", min_value=10000, max_value=10000000, value=100000, step=10000)
-    risk_pct = st.select_slider("Risk budget per trade (%)", options=[0.5, 1.0, 1.5, 2.0], value=1.0)
-    allocation_pct = st.slider("Maximum allocation per stock (%)", min_value=5, max_value=50, value=20, step=5)
-    cost_bps = st.select_slider("Estimated cost (bps per side)", options=[0, 5, 10, 20, 30], value=10)
-    selected_strategy = st.selectbox("Strategy for factor comparison", STRATEGIES, index=1)
-    run = st.button("RUN FULL RESEARCH", type="primary", use_container_width=True)
-    st.caption("Daily candles. Signals use the previous completed session; simulated entries/exits use the next session open, except stop/target triggers.")
-
+st.info(
+    "Model definition: 5-session confirmed pivot low followed by a confirmed pivot high; "
+    "entry on a later 78.6% pullback touch; target is that prior swing high. "
+    "Minimum liquidity uses 20-session average traded value (Close × Volume)."
+)
 
 if run:
-    all_data = {}
-    errors = {}
+    with st.spinner("Downloading current Nifty LargeMidcap 250 constituents..."):
+        try:
+            symbols, universe_source = fetch_universe()
+        except Exception as exc:
+            st.error(str(exc))
+            st.stop()
+
+    st.write(f"Universe loaded: **{len(symbols)} stocks**")
+    st.caption(f"Constituent source: {universe_source}")
+
     progress = st.progress(0)
     status = st.empty()
-    for n, (stock, symbol) in enumerate(STOCKS.items(), start=1):
-        status.write(f"Loading {stock}...")
+    data_map, errors = download_market_data(tuple(symbols), "2y")
+    if not data_map:
+        st.error("Yahoo Finance se usable price data nahi mila. Thodi der baad retry karein.")
+        st.stop()
+
+    end_date = max(df.index.max() for df in data_map.values()).date()
+    start_date = (pd.Timestamp(end_date) - pd.Timedelta(days=period_days[1])).date()
+    all_entries = []
+    open_positions = []
+    processed = 0
+    total = len(data_map)
+
+    for stock, frame in data_map.items():
         try:
-            all_data[stock] = load_stock(symbol, period)
+            entries, open_pos = simulate_symbol(stock, frame, start_date, end_date, min_turnover_cr)
+            if not entries.empty:
+                all_entries.append(entries)
+            if open_pos:
+                open_positions.append(open_pos)
         except Exception as exc:
-            errors[stock] = f"{type(exc).__name__}: {str(exc)[:250]}"
-        progress.progress(n / len(STOCKS))
-    status.empty()
-    progress.empty()
+            errors[stock] = f"Simulation error: {str(exc)[:160]}"
+        processed += 1
+        progress.progress(processed / max(total, 1))
+        status.write(f"Analysing {stock} ({processed}/{total})")
 
-    if not all_data:
-        st.error("No stock data could be loaded. Check network access or Yahoo Finance availability.")
-        for stock, error in errors.items():
-            st.write(f"**{stock}:** {error}")
+    entries_df = pd.concat(all_entries, ignore_index=True) if all_entries else pd.DataFrame()
+    open_df = pd.DataFrame(open_positions)
+    if not entries_df.empty:
+        completed = entries_df[entries_df["Status"] == "TARGET EXIT"].copy()
+        open_entries = entries_df[entries_df["Status"] == "OPEN"].copy()
+        entry_events = len(entries_df)
+        unique_bought = entries_df["Stock"].nunique()
+        exit_count = len(completed)
     else:
-        per_stock_capital = float(starting_capital) / len(STOCKS)
-        summary_rows = []
-        trade_frames = []
-        open_rows = []
-        factor_rows = []
+        completed = pd.DataFrame()
+        open_entries = pd.DataFrame()
+        entry_events = unique_bought = exit_count = 0
 
-        for strategy in STRATEGIES:
-            for factor in FACTOR_MODES:
-                group_trades = []
-                group_open = []
-                for stock, frame in all_data.items():
-                    trades, open_pos = backtest_stock(
-                        stock, frame, strategy, factor, per_stock_capital,
-                        risk_pct, allocation_pct, cost_bps
-                    )
-                    if not trades.empty:
-                        group_trades.append(trades)
-                    if open_pos:
-                        group_open.append(open_pos)
-                combined = pd.concat(group_trades, ignore_index=True) if group_trades else pd.DataFrame()
-                open_df = pd.DataFrame(group_open)
-                stats = summarize(combined, starting_capital)
-                summary_rows.append({"Strategy": strategy, "Factor": factor, **stats})
-                if strategy == selected_strategy:
-                    factor_rows.append({"Factor": factor, **stats})
-                if strategy == selected_strategy and factor == "BASELINE":
-                    pass
-                trade_frames.append(combined.assign(Strategy=strategy, Factor=factor) if not combined.empty else combined)
-                if not open_df.empty:
-                    open_df["Strategy"] = strategy
-                    open_df["Factor"] = factor
-                    open_rows.append(open_df)
-
-        summary_df = pd.DataFrame(summary_rows)
-        factor_df = pd.DataFrame(factor_rows)
-        all_trades = pd.concat([x for x in trade_frames if not x.empty], ignore_index=True) if any(not x.empty for x in trade_frames) else pd.DataFrame()
-        open_positions_df = pd.concat(open_rows, ignore_index=True) if open_rows else pd.DataFrame()
-
-        st.session_state["kj1130"] = {
-            "period": period_label,
-            "capital": starting_capital,
-            "risk": risk_pct,
-            "allocation": allocation_pct,
-            "cost": cost_bps,
-            "selected_strategy": selected_strategy,
-            "summary": summary_df,
-            "factor": factor_df,
-            "trades": all_trades,
-            "open": open_positions_df,
-            "errors": errors,
-        }
-
-# --------------------------- Display ---------------------------
-
-result = st.session_state.get("kj1130")
-if result:
-    st.subheader("Research Overview")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Virtual Capital", money(result["capital"]))
-    c2.metric("Stocks Loaded", f"{len(STOCKS) - len(result['errors'])}/7")
-    c3.metric("Period", result["period"])
-    c4.metric("Strategy", result["selected_strategy"])
-
-    if result["errors"]:
-        with st.expander("Data loading warnings", expanded=True):
-            for stock, error in result["errors"].items():
-                st.warning(f"{stock}: {error}")
-
-    st.subheader("Strategy & Factor Comparison")
-    summary = result["summary"].copy()
-    if not summary.empty:
-        display = summary.copy()
-        for col in ["Net PnL", "Avg Win", "Avg Loss"]:
-            display[col] = display[col].map(money)
-        for col in ["Win Rate %", "Return %", "Trade-sequence Max DD %"]:
-            display[col] = display[col].map(lambda x: f"{safe_num(x):.2f}%")
-        display["Profit Factor"] = display["Profit Factor"].map(lambda x: "∞" if np.isinf(x) else f"{safe_num(x):.2f}")
-        st.dataframe(display, use_container_width=True, hide_index=True)
-
-    st.subheader(f"Factor Impact — {result['selected_strategy']}")
-    factor = result["factor"].copy()
-    if not factor.empty:
-        chart_data = factor[["Factor", "Net PnL"]].copy()
-        st.plotly_chart(px.bar(chart_data, x="Factor", y="Net PnL", title="Net P&L by factor mode"), use_container_width=True)
-        st.dataframe(factor, use_container_width=True, hide_index=True)
-        base = factor[factor["Factor"] == "BASELINE"]
-        if not base.empty:
-            baseline_pnl = safe_num(base.iloc[0]["Net PnL"])
-            factor["vs Baseline PnL"] = factor["Net PnL"].map(lambda x: safe_num(x) - baseline_pnl)
-            st.caption("Positive difference means higher historical P&L than BASELINE; it does not establish future performance.")
-
-    st.subheader("Open Positions — Mark to Market")
-    if result["open"].empty:
-        st.info("No open simulated positions at the end of the selected historical period.")
+    # Per-share P&L is not a portfolio return. Equal ₹1 notional per stock is
+    # used only for a comparable, explicitly labelled normalized illustration.
+    if not open_df.empty:
+        open_df["Illustrative ₹10,000 Position P&L"] = (
+            open_df["Running P&L %"] / 100 * 10000
+        ).round(2)
+        open_running = float(open_df["Illustrative ₹10,000 Position P&L"].sum())
     else:
-        st.dataframe(result["open"], use_container_width=True, hide_index=True)
+        open_running = 0.0
 
-    st.subheader("Trade History")
-    if result["trades"].empty:
-        st.info("No completed simulated trades in this configuration.")
+    if not completed.empty:
+        completed["Illustrative ₹10,000 Position P&L"] = (
+            completed["P&L %"] / 100 * 10000
+        ).round(2)
+        realized_illustrative = float(completed["Illustrative ₹10,000 Position P&L"].sum())
     else:
-        trades = result["trades"].copy()
-        if "Entry Date" in trades:
-            trades["Entry Date"] = pd.to_datetime(trades["Entry Date"]).dt.strftime("%Y-%m-%d")
-        if "Exit Date" in trades:
-            trades["Exit Date"] = pd.to_datetime(trades["Exit Date"]).dt.strftime("%Y-%m-%d")
-        st.dataframe(trades, use_container_width=True, hide_index=True)
+        realized_illustrative = 0.0
 
-    st.subheader("Download Reports")
-    tables = {
-        "strategy_factor_summary": result["summary"],
-        "factor_impact": result["factor"],
-        "completed_trade_history": result["trades"],
-        "open_positions_mark_to_market": result["open"],
-    }
-    zip_bytes = build_zip(tables)
+    summary = pd.DataFrame([{
+        "Research Window": period_days[0],
+        "Constituents in Universe": len(symbols),
+        "Stocks with usable data": len(data_map),
+        "Entry Events": entry_events,
+        "Unique Stocks Bought": unique_bought,
+        "Target Exits": exit_count,
+        "Still Open Positions": len(open_df),
+        "Realized P&L (₹10k normalized per trade)": round(realized_illustrative, 2),
+        "Open Running P&L (₹10k normalized per position)": round(open_running, 2),
+        "Combined Illustrative P&L": round(realized_illustrative + open_running, 2),
+        "Liquidity Filter (₹Cr/day)": min_turnover_cr,
+        "Fibonacci Level": "78.6%",
+        "Stop Loss": "None",
+    }])
+
+    st.success("Fibonacci positional research completed.")
+    cols = st.columns(5)
+    cols[0].metric("Entry events", f"{entry_events:,}")
+    cols[1].metric("Unique stocks bought", f"{unique_bought:,}")
+    cols[2].metric("Target exits", f"{exit_count:,}")
+    cols[3].metric("Open positions", f"{len(open_df):,}")
+    cols[4].metric("Open running P&L*", f"₹{open_running:,.0f}")
+
+    st.subheader("Research summary")
+    st.dataframe(summary, use_container_width=True, hide_index=True)
+    st.caption("*Open P&L shown as a normalized illustration: ₹10,000 notional per open position. It is not an account-level portfolio return.")
+
+    if not open_df.empty:
+        st.subheader("Currently open positions — marked to latest close")
+        st.dataframe(open_df.sort_values("Running P&L %"), use_container_width=True, hide_index=True)
+    else:
+        st.info("Research window ke end par koi open position nahi mili.")
+
+    if not entries_df.empty:
+        st.subheader("All entry and exit events")
+        st.dataframe(entries_df.sort_values(["Entry Date", "Stock"]), use_container_width=True, hide_index=True)
+        st.subheader("Entry / exit status")
+        status_counts = entries_df["Status"].value_counts().rename_axis("Status").reset_index(name="Count")
+        st.plotly_chart(px.bar(status_counts, x="Status", y="Count", text="Count"), use_container_width=True)
+
+    if errors:
+        with st.expander(f"Data warnings ({len(errors)})"):
+            st.dataframe(pd.DataFrame([{"Stock": k, "Warning": v} for k, v in errors.items()]),
+                         use_container_width=True, hide_index=True)
+
+    settings_text = (
+        f"Window: {period_days[0]}\nEnd date: {end_date}\nStart date: {start_date}\n"
+        f"Universe: Nifty LargeMidcap 250 current constituents\nPivot confirmation: {PIVOT} sessions each side\n"
+        f"Retracement: {FIB}\nTarget: previous confirmed swing high\n"
+        f"Minimum average traded value: ₹{min_turnover_cr} crore/day\nStop-loss: None\n"
+        "Open P&L normalization: ₹10,000 notional per open position"
+    )
     st.download_button(
-        "Download complete research ZIP",
-        data=zip_bytes,
-        file_name="KJ_AI_Trader_11_30_Reports.zip",
+        "DOWNLOAD COMPLETE FIBONACCI REPORT ZIP",
+        data=make_zip(summary, entries_df, open_df, errors, settings_text),
+        file_name="KJ_AI_Trader_11_31_Fibonacci_Research.zip",
         mime="application/zip",
+        type="primary",
         use_container_width=True,
     )
-    for name, frame in tables.items():
-        st.download_button(
-            f"Download {name}.csv",
-            data=frame.to_csv(index=False).encode("utf-8-sig"),
-            file_name=f"KJ_AI_Trader_11_30_{name}.csv",
-            mime="text/csv",
-            key=f"download_{name}",
-        )
+    st.session_state["fib1131"] = {
+        "summary": summary, "entries": entries_df, "open": open_df,
+        "errors": errors, "settings": settings_text,
+    }
 else:
-    st.info("Set your research parameters in the sidebar and tap RUN FULL RESEARCH.")
+    st.warning("Research start karne ke liye sidebar mein RUN button dabayein.")
 
 st.divider()
 st.caption(
-    "Important: This is a historical research and virtual simulation tool, not a prediction or guarantee. "
-    "Results depend on Yahoo Finance data, simplified execution assumptions and estimated costs. "
-    "VWAP20 is a 20-session rolling volume-weighted typical-price proxy, not intraday VWAP. "
-    "Trade-sequence drawdown is calculated from realised trade P&L in chronological order; it is not a daily mark-to-market portfolio drawdown."
+    "Important limitations: this uses today's index constituents, so historical survivorship bias remains. "
+    "Yahoo Finance adjusted daily OHLCV is free but may be missing, delayed or inconsistent. "
+    "A daily candle cannot reveal the exact intraday sequence of touches; target checks begin the day after entry. "
+    "No stop-loss means losses can remain open and can become very large. "
+    "This is an educational historical simulation, not a live scanner, investment recommendation or guarantee."
 )
